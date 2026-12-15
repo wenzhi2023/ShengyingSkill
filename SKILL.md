@@ -1,0 +1,16 @@
+---
+name: shengying
+description: 使用声影账号查询授权模型、素材与作品，上传和下载媒体，调用声音合成、图片生成与编辑、H3 视频、数字人口播，查询或恢复已有任务。供用户直接使用或由其他创作技能调用。
+metadata:
+  version: "0.1.22"
+---
+
+# 声影
+
+使用本目录的 Python 3.10+ 标准库脚本 `scripts/shengying.py`。其他技能也可按 [命令与参数](references/api.md) 调用同一脚本，按 JSON 返回值处理。保留调用方提供的素材、提示词、模式和输出位置，不自动追加创作、剪辑或部署步骤。
+
+1. 从运行环境读取唯一凭据 `SHENGYING_API_KEY`。缺少时指导用户在声影 Cline「账号设置 → 智能体 API Key」创建并通过智能体的安全环境变量配置。禁止在对话、命令参数、文件或日志中填入密钥。先用 `whoami` 核对授权。只读 Key 仅允许 whoami、assets、tasks、inspect。创作需要对应模型已部署并授权。
+2. 查询历史用 tasks 或 inspect。实际生成前查 assets 复用同模块素材，必要时 upload。用 models 检查服务能力。用户只要求方案、估算或查询时不要提交生成。
+3. 生成时用 uuid 创建一次请求号，按参数表将 JSON 经标准输入传给 reserve。返回的 id 是云端任务编号。核对返回 payload 与本次请求一致后，只有明确需要新生成且状态 reserved 才执行 submit。不得本地缓存业务数据。
+4. 中断或超时后用原编号 status 查询，必要时从 tasks 找回。预留响应丢失可用相同 request_id 和完全相同的参数恢复预留。不得换号重试。每 10–15 秒查询，completed 后用 download 保存至未占用的目标。failed、expired、deleted 停止，uncertain 或持续网络异常只查询原任务，报告编号及待确认状态。
+5. 仅在可信环境运行。认证与记录走声影，媒体、推理和状态直连 Modal，服务可见运行环境的网络出口。创作 Key 可取得授权模型的服务密钥，撤销平台 Key 不会撤销已获取的服务密钥。勿展示配置、签名链接或请求头。

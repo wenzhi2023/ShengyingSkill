@@ -1,0 +1,34 @@
+# 调用约定
+
+从技能根目录执行 `python3 scripts/shengying.py 命令`，Windows 可用 `py -3`。成功返回 JSON，失败退出码非零。无第三方依赖。仅通过安全环境变量 SHENGYING_API_KEY 注入声影智能体密钥。
+
+| 命令 | 用途 |
+|---|---|
+| whoami | 用户及 key.profile、key.modules、有效期 |
+| models | 已部署模块的可达性及能力，可能唤醒服务 |
+| assets / tasks | 最近最多 100 条记录中的授权项，数组键同命令名 |
+| inspect --task UUID | 云端记录快照 |
+| upload --module video --kind image --file 路径 | 上传并返回素材 id。kind 可为 image、audio、video |
+| download-asset --asset UUID --out 路径 | 保存原始素材 |
+| uuid | 离线生成 request_id |
+| reserve | 从 stdin 读一个 JSON 对象，在云端预留，返回 id、status、payload |
+| submit --task UUID | 领取一次并提交，可能产生费用 |
+| status --task UUID | 查询并同步进度，不提交推理 |
+| download --task UUID --out 路径 | 刷新链接并保存成品，不覆盖文件 |
+
+## 预留示例
+
+将 REQUEST_UUID 替换为 uuid 命令的输出字段，每次新任务只取一次。示例为传给 reserve 的标准输入。
+
+```json
+{"module":"video","request_id":"REQUEST_UUID","task_type":"text_to_video","prompt":"海面泛起微光","duration":5,"aspect_ratio":"16:9","generation_mode":"fast"}
+```
+
+所有任务都要 module 和 request_id。素材使用相同模块 upload 或 assets 返回的 id，跨模块需重新上传，图片作品转视频除外。
+
+- voice 传 text、audio_id、reference_text（参考录音原文）、speed（0.5–2）。仅上传音频。
+- image 传 prompt、aspect_ratio（1:1、16:9、9:16）、seed（0 至 4294967295 整数）。task_type 为 text_to_image 或 image_to_image。后者加 reference_ids（1–10 个不同图片 UUID，按顺序）。旧服务可改用 reference_id、可选 second_reference_id 及 strength（0.2–0.95），勿混用。图片 PNG/JPEG/WebP，最大 20 MiB。
+- video 传 prompt、duration（5/10/15 秒）、aspect_ratio（16:9 或 9:16）、task_type。可选非负整数 seed 和 generation_mode（economy 经济、fast 默认极速、quality 画质增强）。画幅表示方向，勿传超分输出尺寸。text_to_video 无素材，image_to_video 加 image_id 或已完成图片作品的 image_task_id（需同时授权 image），first_last_frame 加 first_id 和 last_id，reference_to_video 加 image_ids、video_ids、audio_ids 数组（分别最多 9、3、3，总数 1–12）。
+- shuziren 传 video_id、audio_id、resolution（720 或 1080）。素材为同一部署的 MP4/MOV 与 WAV/MP3。
+
+输出通常分别为 WAV、PNG、MP4、MP4，以任务 metadata 为准。HTTP 401 检查密钥有效期，403 检查权限，429 检查并发及素材上限。提交后发生任何错误都保留原编号。

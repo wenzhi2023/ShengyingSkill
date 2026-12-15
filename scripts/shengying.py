@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""D1 metadata + direct Modal media. Credentials live only in process memory."""
+import argparse
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "0.1.22"
+
+class SafeError(Exception):
+    pass
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+class Client:
+    def __init__(self):
+        self.key = os.environ.get('SHENGYING_API_KEY', '')
+        if not re.fullmatch(r'syak_[a-f0-9]{64}', self.key):
+            raise SafeError('请在安全环境变量 SHENGYING_API_KEY 中配置平台 API Key')
+        self.base = 'https://modalweb.y8h.top'
+        self.http = urllib.request.build_opener(NoRedirect())
+        self.http.addheaders = [('User-Agent', 'ShengyingSkill/' + VERSION)]
+        self.config = None
+
+    def request(self, url, method='GET', data=None, key=None, headers=None):
+        h = dict(headers or {})
+        if key:
+            h['Authorization'] = 'Bearer ' + key
+        if isinstance(data, dict):
+            data = json.dumps(data).encode()
+            h['Content-Type'] = 'application/json'
+        req = urllib.request.Request(url, data=data, headers=h, method=method)
+        try:
+            with self.http.open(req, timeout=120) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            # Never expose request headers, signed URLs or upstream body secrets.
+            raise SafeError(f'接口返回 HTTP {exc.code}；提交失败时只查询原任务，不要重新生成') from None
+        except (OSError, ValueError):
+            raise SafeError('网络或响应异常；提交结果可能待确认，只查询原任务') from None
+
+    def cloud(self, path, method='GET', data=None):
+        return self.request(self.base+'/api/agent'+path, method, data, self.key)
+
+    def deployment(self, module=None, deployment_id=None):
+        if self.config is None:
+            self.config = self.cloud('/config')
+        rows = self.config['deployments']
+        d = next((x for x in rows if (x['id'] == deployment_id if deployment_id else x['module'] == module)), None)
+        if not d:
+            raise SafeError('所需部署未授权或已移除；请检查账号和模型授权')
+        u = urllib.parse.urlsplit(d['base_url'])
+        if u.scheme != 'https' or not u.hostname or not u.hostname.endswith('.modal.run') or u.username or u.password or u.query or u.fragment or u.path not in ('', '/'):
+            raise SafeError('模型配置无效')
+        return d
+
+    def model(self, d, path, method='GET', data=None, headers=None):
+        return self.request(d['base_url']+path, method, data, d['api_key'], headers)
+
+    def signed(self, url, d):
+        import time
+        u = urllib.parse.urlsplit(url)
+        q = urllib.parse.parse_qs(u.query)
+        if (u.scheme != 'https' or u.netloc != urllib.parse.urlsplit(d['base_url']).netloc
+                or u.username or u.password or u.fragment
+                or not re.fullmatch(r'/(files|image/generations|audio/speech|video/generations)/[a-f0-9]{32}(?:\.[a-z0-9]+)?/download', u.path)
+                or not re.fullmatch(r'[a-f0-9]{64}', q.get('signature', [''])[0])
+                or not q.get('expires', [''])[0].isdigit()
+                or int(q['expires'][0]) <= time.time()):
+            raise SafeError('模型返回了无效或过期的下载链接')
+        return url
+
+    def models(self):
+        rows = self.cloud('/config')['deployments']
+        result = {}
+        for row in rows:
+            module = row['module']
+            if module in result:
+                continue
+            d = self.deployment(module=module)
+            try:
+                health = self.model(d, '/health')
+                result[module] = {k: health[k] for k in (
+                    'client_task_id', 'image_to_image', 'multi_reference',
+                    'max_reference_images', 'generation_modes', 'task_types', 'durations', 'aspect_ratios') if k in health}
+                result[module]['reachable'] = True
+            except SafeError:
+                result[module] = {'reachable': False}
+        return {'models': result}
+
+    def asset_url(self, a):
+        source = self.deployment(deployment_id=a['deployment_id'])
+        data = self.model(source, '/files/'+a['file_id'])
+        if data['file_id'] != a['file_id']:
+            raise SafeError('素材编号不匹配')
+        return self.signed(data['url'], source)
+
+    def save_asset(self, asset_id, out):
+        for a in self.cloud('/records/assets')['assets']:
+            if a['id'] == asset_id:
+                return self.download(self.asset_url(a), out)
+        raise SafeError('素材不存在或已过期')
+
+    def upload(self, module, kind, file):
+        d = self.deployment(module=module)
+        p = Path(file).resolve()
+        size = p.stat().st_size
+        if not 0 < size <= 500_000_000:
+            raise SafeError('文件大小须在 1–500,000,000 字节之间')
+        mime = mimetypes.guess_type(p.name)[0] or {'video':'video/mp4','audio':'audio/wav','image':'image/png'}[kind]
+        if kind not in {'voice':['audio'], 'image':['image'], 'shuziren':['audio','video'],
+                        'video':['audio','video','image']}[module] or not mime.startswith(kind+'/'):
+            raise SafeError('素材类型与模块或文件不匹配')
+        if module == 'image' and (size > 20*1024*1024 or mime not in ('image/png','image/jpeg','image/webp')):
+            raise SafeError('图片须为 20 MB 以内的 PNG、JPEG 或 WebP')
+        query = urllib.parse.urlencode({'filename':p.name,'kind':kind})
+        # urllib streams the file, no local business index or binary cache.
+        with p.open('rb') as f:
+            data = self.model(d, '/files?'+query, 'POST', f, {'Content-Type':mime,'Content-Length':str(size)})
+        return self.cloud('/records/assets','POST',{'module':module,'kind':kind,'file_id':data['file_id'],'name':p.name,'size':size,'content_type':mime,'deployment_id':d['id']})
+
+    def reserve(self, payload):
+        fields = {
+            'voice': 'audio_id text reference_text speed',
+            'image': 'task_type prompt aspect_ratio seed reference_ids reference_id second_reference_id strength',
+            'video': ('task_type prompt aspect_ratio width height seed duration generation_mode image_id '
+                      'image_task_id first_id last_id image_ids video_ids audio_ids'),
+            'shuziren': 'audio_id video_id resolution',
+        }
+        if set(payload) - {'request_id', 'module'} - set(fields[payload['module']].split()):
+            raise SafeError('包含不支持的参数，请核对参数表')
+        d = self.deployment(module=payload['module'])
+        # request_id must come from the authored payload, never regenerated on retry.
+        if not re.fullmatch(r'[a-f0-9-]{36}', payload.get('request_id','')):
+            raise SafeError('payload 中需要稳定的 request_id（UUID）；重试须使用相同值')
+        return self.cloud('/records/tasks','POST',{**payload,'deployment_id':d['id']})
+
+    def task(self, task_id):
+        if not re.fullmatch(r'[a-f0-9-]{36}', task_id):
+            raise SafeError('任务编号无效')
+        return self.cloud('/records/tasks/'+task_id)
+
+    @staticmethod
+    def route(module):
+        if module == 'image':
+            return '/image/generations'
+        return '/audio/speech' if module == 'voice' else '/video/generations'
+
+    def submission(self, t, d):
+        p = t['payload']
+        assets = {x['id']:x for x in self.cloud('/records/assets')['assets']}
+        def asset(id):
+            a = assets.get(id)
+            if not a or a['module'] != t['module']:
+                raise SafeError('素材不存在或已过期')
+            return a
+        def url(id):
+            return self.asset_url(asset(id))
+        def local_file(id):
+            a = asset(id)
+            if a['deployment_id'] != d['id']:
+                raise SafeError('素材必须来自当前部署')
+            return a['file_id']
+        if t['module'] == 'image':
+            w, h = {'1:1':(1024,1024),'16:9':(1280,720),'9:16':(720,1280)}[p['aspect_ratio']]
+            q = dict(prompt=p['prompt'].strip(), width=w, height=h, seed=p['seed'])
+            if 'reference_ids' in p:
+                q['reference_file_ids'] = [local_file(x) for x in p['reference_ids']]
+            elif 'reference_id' in p:
+                q.update(reference_file_id=local_file(p['reference_id']), strength=p['strength'])
+                if 'second_reference_id' in p:
+                    q['second_reference_file_id'] = local_file(p['second_reference_id'])
+        elif t['module'] == 'shuziren':
+            q = dict(resolution=p['resolution'], video_id=local_file(p['video_id']),
+                     audio_id=local_file(p['audio_id']))
+        elif t['module'] == 'voice':
+            q = {k:p[k] for k in ('text','reference_text','speed')}
+            q['reference_audio_url'] = url(p['audio_id'])
+        else:
+            q = {k:p[k] for k in ('task_type','prompt','duration')}
+            ratio = p.get('aspect_ratio') or ('16:9' if p.get('width') == 1280 else '9:16')
+            w, h = (1280,720) if ratio == '16:9' else (720,1280)
+            q.update(aspect_ratio=ratio, width=w, height=h)
+            if p.get('generation_mode', 'fast') != 'fast':
+                q['generation_mode'] = p['generation_mode']
+            if p['task_type'] == 'image_to_video' and 'image_task_id' in p:
+                image = self.task(p['image_task_id'])
+                if image['module'] != 'image' or image['status'] != 'completed':
+                    raise SafeError('图片作品不可用')
+                source = self.deployment(deployment_id=image['deployment_id'])
+                data = self.model(source, '/image/generations/'+image['modal_id'])
+                if data['task_id'] != image['modal_id']:
+                    raise SafeError('图片任务编号不匹配')
+                q['image_url'] = self.signed(data['image_url'], source)
+            if 'seed' in p:
+                q['seed'] = p['seed']
+            for dest,src in [('image_url','image_id'),('first_frame_url','first_id'),('last_frame_url','last_id')]:
+                if src in p and p['task_type'] == ('image_to_video' if src == 'image_id' else 'first_last_frame'):
+                    q[dest] = url(p[src])
+            if p['task_type'] == 'reference_to_video':
+                for dest,src in [('reference_image_urls','image_ids'),('reference_video_urls','video_ids'),('reference_audio_urls','audio_ids')]:
+                    q[dest] = [url(x) for x in p.get(src,[])]
+        return q
+
+    def submit(self, task_id):
+        t = self.task(task_id)
+        if t['status'] != 'reserved':
+            return self.status(task_id)  # Recovery is GET-only at Modal.
+        d = self.deployment(deployment_id=t['deployment_id'])
+        health = self.model(d, '/health')
+        p = t['payload']
+        if (t['module'] == 'video' and p.get('generation_mode', 'fast') != 'fast'
+                and p['generation_mode'] not in health.get('generation_modes', [])):
+            raise SafeError('当前部署不支持所选视频模式，请更新视频服务')
+        if t['module'] == 'image' and p.get('task_type') == 'image_to_image':
+            if (not health.get('image_to_image')
+                    or ('second_reference_id' in p and not health.get('multi_reference'))
+                    or len(p.get('reference_ids', [])) > health.get('max_reference_images', 0)):
+                raise SafeError('当前部署不支持所选参考图参数，请更新图片服务')
+        if not health.get('client_task_id'):
+            raise SafeError('管理员需先更新模型，以支持稳定任务编号')
+        q = self.submission(t, d)  # Resolve and validate materials before claiming.
+        claim = self.cloud('/records/tasks/'+task_id+'/claim','POST',{})
+        t = claim['task']
+        if not claim['should_submit']:
+            return t
+        q['task_id' if t['module'] == 'image' else 'client_task_id'] = t['modal_id']
+        try:
+            data = self.model(d, self.route(t['module']), 'POST', q)
+            if data['task_id'] != t['modal_id']:
+                raise SafeError('执行编号不匹配')
+            return self.cloud('/records/tasks/'+task_id+'/state','POST',data if data.get('status') == 'completed' else {'task_id':t['modal_id'],'status':data.get('status','queued')})
+        except Exception:
+            try:
+                self.cloud('/records/tasks/'+task_id+'/state','POST',{'task_id':t['modal_id'],'status':'uncertain','error':'提交结果待确认，只查询原任务，不重复生成'})
+            except Exception:
+                pass
+            raise SafeError('任务 '+task_id+' 提交结果待确认；运行 status 查询，不要新建任务') from None
+
+    def status(self, task_id, download=None):
+        t = self.task(task_id)
+        if not t.get('modal_id') or t['status'] in ('failed','expired','deleted'):
+            if download:
+                raise SafeError('任务尚无可下载结果')
+            return t
+        d = self.deployment(deployment_id=t['deployment_id'])
+        data = self.model(d, self.route(t['module'])+'/'+t['modal_id'])
+        if data.get('task_id') != t['modal_id']:
+            raise SafeError('执行编号不匹配')
+        result = self.cloud('/records/tasks/'+task_id+'/state','POST',data)
+        if download:
+            if data.get('status') != 'completed':
+                raise SafeError('任务未完成')
+            return self.download(self.signed(data.get('audio_url') or data.get('video_url') or data.get('image_url'),d), download)
+        return result
+
+    def download(self, url, output):
+        # Explicit user-selected artifact, never an authoritative metadata cache.
+        p = Path(output).resolve()
+        created = False
+        try:
+            # Open first so an existing user's file is never modified or deleted.
+            with p.open('xb') as f:
+                created = True
+                with self.http.open(urllib.request.Request(url),timeout=120) as response:
+                    import shutil
+                    shutil.copyfileobj(response,f,1024*1024)
+        except Exception:
+            if created:
+                p.unlink(missing_ok=True)
+            raise SafeError('下载失败或目标已存在；不会重新生成') from None
+        return {'saved_to':str(p)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="声影通用创作工具")
+    parser.add_argument('--version', action='version', version=VERSION)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    for command in ('whoami', 'models', 'assets', 'tasks', 'uuid', 'reserve'):
+        sub.add_parser(command)
+    upload = sub.add_parser('upload')
+    upload.add_argument('--module', choices=['voice','video','image','shuziren'], required=True)
+    upload.add_argument('--kind', choices=['audio','video','image'], required=True)
+    upload.add_argument('--file', required=True)
+    for command in ('submit','status','download','download-asset','inspect'):
+        x = sub.add_parser(command)
+        x.add_argument('--asset' if command == 'download-asset' else '--task', required=True)
+        if command.startswith('download'):
+            x.add_argument('--out', required=True)
+    args = parser.parse_args()
+    try:
+        if args.cmd == 'uuid':
+            import uuid
+            print(json.dumps({'request_id': str(uuid.uuid4())}))
+            return 0
+        c = Client()
+        if args.cmd == 'whoami':
+            result = c.cloud('/me')
+        elif args.cmd == 'models':
+            result = c.models()
+        elif args.cmd in ('assets','tasks'):
+            result = c.cloud('/records/'+args.cmd)
+        elif args.cmd == 'upload':
+            result = c.upload(args.module,args.kind,args.file)
+        elif args.cmd == 'reserve':
+            result = c.reserve(json.load(sys.stdin))
+        elif args.cmd == 'submit':
+            result = c.submit(args.task)
+        elif args.cmd == 'inspect':
+            result = c.task(args.task)
+        elif args.cmd == 'download-asset':
+            result = c.save_asset(args.asset,args.out)
+        else:
+            result = c.status(args.task, args.out if args.cmd == 'download' else None)
+        print(json.dumps(result, ensure_ascii=False, default=str))
+    except SafeError as exc:
+        print(json.dumps({'error':str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    except Exception:
+        print('{"error":"输入、文件或响应异常，请检查原任务，勿重复生成"}', file=sys.stderr)
+        return 1
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())
