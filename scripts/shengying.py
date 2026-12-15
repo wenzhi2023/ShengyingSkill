@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.22"
+VERSION = "0.1.23"
 
 class SafeError(Exception):
     pass
