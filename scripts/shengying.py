@@ -7,11 +7,12 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.23"
+VERSION = "0.1.24"
 
 class SafeError(Exception):
     pass
@@ -66,7 +67,6 @@ class Client:
         return self.request(d['base_url']+path, method, data, d['api_key'], headers)
 
     def signed(self, url, d):
-        import time
         u = urllib.parse.urlsplit(url)
         q = urllib.parse.parse_qs(u.query)
         if (u.scheme != 'https' or u.netloc != urllib.parse.urlsplit(d['base_url']).netloc
@@ -89,7 +89,7 @@ class Client:
             try:
                 health = self.model(d, '/health')
                 result[module] = {k: health[k] for k in (
-                    'client_task_id', 'image_to_image', 'multi_reference',
+                    'client_task_id', 'voice_design', 'image_to_image', 'multi_reference',
                     'max_reference_images', 'generation_modes', 'task_types', 'durations', 'aspect_ratios') if k in health}
                 result[module]['reachable'] = True
             except SafeError:
@@ -129,10 +129,12 @@ class Client:
 
     def reserve(self, payload):
         fields = {
-            'voice': 'audio_id text reference_text speed',
+            'vox': 'name prompt text language',
+            'qwen': 'name prompt text language',
+            'voice': 'audio_id voice_task_id text reference_text speed',
             'image': 'task_type prompt aspect_ratio seed reference_ids reference_id second_reference_id strength',
             'video': ('task_type prompt aspect_ratio width height seed duration generation_mode image_id '
-                      'image_task_id first_id last_id image_ids video_ids audio_ids'),
+                      'image_task_id voice_task_id first_id last_id image_ids video_ids audio_ids'),
             'shuziren': 'audio_id video_id resolution',
         }
         if set(payload) - {'request_id', 'module'} - set(fields[payload['module']].split()):
@@ -152,10 +154,21 @@ class Client:
     def route(module):
         if module == 'image':
             return '/image/generations'
-        return '/audio/speech' if module == 'voice' else '/video/generations'
+        return '/audio/speech' if module in ('voice','vox','qwen') else '/video/generations'
 
     def submission(self, t, d):
         p = t['payload']
+        if t['module'] in ('vox','qwen'):
+            return dict(prompt=p['prompt'],text=p['text'],language=p.get('language','Auto'))
+        def design_url():
+            sample = self.task(p['voice_task_id'])
+            if sample['module'] not in ('vox','qwen') or sample['status'] != 'completed':
+                raise SafeError('音色不可用')
+            source = self.deployment(deployment_id=sample['deployment_id'])
+            data = self.model(source, '/audio/speech/'+sample['modal_id'])
+            if data.get('task_id') != sample['modal_id'] or data.get('status') != 'completed':
+                raise SafeError('音色状态异常')
+            return self.signed(data['audio_url'],source)
         assets = {x['id']:x for x in self.cloud('/records/assets')['assets']}
         def asset(id):
             a = assets.get(id)
@@ -183,7 +196,7 @@ class Client:
                      audio_id=local_file(p['audio_id']))
         elif t['module'] == 'voice':
             q = {k:p[k] for k in ('text','reference_text','speed')}
-            q['reference_audio_url'] = url(p['audio_id'])
+            q['reference_audio_url'] = design_url() if 'voice_task_id' in p else url(p['audio_id'])
         else:
             q = {k:p[k] for k in ('task_type','prompt','duration')}
             ratio = p.get('aspect_ratio') or ('16:9' if p.get('width') == 1280 else '9:16')
@@ -208,6 +221,8 @@ class Client:
             if p['task_type'] == 'reference_to_video':
                 for dest,src in [('reference_image_urls','image_ids'),('reference_video_urls','video_ids'),('reference_audio_urls','audio_ids')]:
                     q[dest] = [url(x) for x in p.get(src,[])]
+                if 'voice_task_id' in p:
+                    q['reference_audio_urls'].append(design_url())
         return q
 
     def submit(self, task_id):
@@ -244,6 +259,23 @@ class Client:
             except Exception:
                 pass
             raise SafeError('任务 '+task_id+' 提交结果待确认；运行 status 查询，不要新建任务') from None
+
+    def voices(self):
+        voices, pending = [], []
+        for t in self.cloud('/records/tasks')['tasks']:
+            if t['module'] not in ('vox','qwen') or t['status'] in ('failed','expired','deleted','reserved'):
+                continue
+            if t['status'] != 'completed' and t.get('modal_id'):
+                try:
+                    t = self.status(t['id'])
+                except SafeError:
+                    pending.append(t['id'])
+                    continue
+            if t['status'] == 'completed' and t['expires_at'] > time.time()*1000:
+                voices.append(t)
+            elif t['status'] not in ('failed','expired','deleted'):
+                pending.append(t['id'])
+        return {'voices':voices,'pending':pending}
 
     def status(self, task_id, download=None):
         t = self.task(task_id)
@@ -284,7 +316,7 @@ def main():
     parser = argparse.ArgumentParser(description="声影通用创作工具")
     parser.add_argument('--version', action='version', version=VERSION)
     sub = parser.add_subparsers(dest='cmd', required=True)
-    for command in ('whoami', 'models', 'assets', 'tasks', 'uuid', 'reserve'):
+    for command in ('whoami', 'models', 'assets', 'tasks', 'voices', 'uuid', 'reserve'):
         sub.add_parser(command)
     upload = sub.add_parser('upload')
     upload.add_argument('--module', choices=['voice','video','image','shuziren'], required=True)
@@ -308,6 +340,8 @@ def main():
             result = c.models()
         elif args.cmd in ('assets','tasks'):
             result = c.cloud('/records/'+args.cmd)
+        elif args.cmd == 'voices':
+            result = c.voices()
         elif args.cmd == 'upload':
             result = c.upload(args.module,args.kind,args.file)
         elif args.cmd == 'reserve':

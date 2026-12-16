@@ -32,3 +32,16 @@
 - shuziren 传 video_id、audio_id、resolution（720 或 1080）。素材为同一部署的 MP4/MOV 与 WAV/MP3。
 
 输出通常分别为 WAV、PNG、MP4、MP4，以任务 metadata 为准。HTTP 401 检查密钥有效期，403 检查权限，429 检查并发及素材上限。提交后发生任何错误都保留原编号。
+
+## 音色设计和我的音色
+
+用 voices 查询未过期的设计音色。设计不需要上传文件。按通用流程获取 request_id，预留并提交一次。例如
+
+```json
+{"request_id":"替换为 uuid 的返回值","module":"vox","name":"绘本老师","prompt":"温柔清亮的成年女声，语速适中，带着好奇和笑意。","text":"推开窗，小松鼠惊喜地发现，昨晚的种子已经开花了！"}
+```
+
+默认 vox，切换时用 qwen。name、prompt、text 必填，上限分别为 70、500、300 字符。VoxCPM2 自动识别语言，Qwen 可选 language 为 Auto、Chinese 或 English。设计音色长期保留，直到用户主动删除。普通作品、上传素材保留 7 天。
+复用时须同时授权来源与目标模块。voice 用 voice_task_id 替代 audio_id，reference_text 取原任务 sample_text，核实与样音一致，录音限 3–30 秒。video 选 reference_to_video，传 voice_task_id，样音排在 audio_ids 之后，共最多 3 条音频，每条至少 2 秒，合计不超过 15 秒，总素材最多 12 个。不要将链接写入参数。
+
+已领取的音色任务可在离线超过 7 天后继续查询。voices 用原编号查询尚未确认的音色，返回 voices 及待确认编号 pending。没有创作授权时使用 tasks 或 inspect。未领取的预留 7 天后过期。不要为确认旧结果创建新任务。
