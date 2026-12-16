@@ -11,8 +11,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
-VERSION = "0.1.24"
+VERSION = "0.1.25"
 
 class SafeError(Exception):
     pass
@@ -127,6 +128,37 @@ class Client:
             data = self.model(d, '/files?'+query, 'POST', f, {'Content-Type':mime,'Content-Length':str(size)})
         return self.cloud('/records/assets','POST',{'module':module,'kind':kind,'file_id':data['file_id'],'name':p.name,'size':size,'content_type':mime,'deployment_id':d['id']})
 
+    def upload_voice(self, module, name, text, file):
+        if module not in ('vox', 'qwen'):
+            raise SafeError('音色模块无效')
+        name, text = name.strip(), text.strip()
+        if not name or len(name) > 70:
+            raise SafeError('音色名称须为 1–70 个字符')
+        if not text or len(text) > 1000:
+            raise SafeError('样音原文须为 1–1000 个字符')
+        p = Path(file).resolve()
+        size, suffix = p.stat().st_size, p.suffix.lower()
+        if suffix not in ('.wav', '.mp3'):
+            raise SafeError('音色仅支持 WAV 或 MP3 音频')
+        if not 0 < size <= 20 * 1024 * 1024:
+            raise SafeError('音色文件须大于 0 且不超过 20 MB')
+        d = self.deployment(module=module)
+        if not self.model(d, '/health').get('upload_voice'):
+            raise SafeError('当前音色部署需更新，以支持上传音色')
+        task_id = uuid.uuid4().hex
+        query = urllib.parse.urlencode({'task_id': task_id, 'filename': 'voice' + suffix})
+        result = self.model(d, '/audio/voices?' + query, 'POST', p.read_bytes(),
+                            {'Content-Type': 'application/octet-stream', 'Content-Length': str(size)})
+        if result.get('task_id') != task_id or result.get('status') != 'completed' or not isinstance(result.get('audio'), dict):
+            raise SafeError('音色上传响应异常')
+        try:
+            return self.cloud('/records/voices', 'POST', {
+                'module': module, 'deployment_id': d['id'], 'task_id': task_id,
+                'name': name, 'text': text, 'audio': result['audio'],
+            })
+        except SafeError:
+            raise SafeError('音频已上传到 Modal，但声影记录保存失败；请刷新 voices 核对，避免重复上传') from None
+
     def reserve(self, payload):
         fields = {
             'vox': 'name prompt text language',
@@ -134,7 +166,7 @@ class Client:
             'voice': 'audio_id voice_task_id text reference_text speed',
             'image': 'task_type prompt aspect_ratio seed reference_ids reference_id second_reference_id strength',
             'video': ('task_type prompt aspect_ratio width height seed duration generation_mode image_id '
-                      'image_task_id voice_task_id first_id last_id image_ids video_ids audio_ids'),
+                      'image_task_id first_id last_id image_ids video_ids audio_ids'),
             'shuziren': 'audio_id video_id resolution',
         }
         if set(payload) - {'request_id', 'module'} - set(fields[payload['module']].split()):
@@ -221,8 +253,6 @@ class Client:
             if p['task_type'] == 'reference_to_video':
                 for dest,src in [('reference_image_urls','image_ids'),('reference_video_urls','video_ids'),('reference_audio_urls','audio_ids')]:
                     q[dest] = [url(x) for x in p.get(src,[])]
-                if 'voice_task_id' in p:
-                    q['reference_audio_urls'].append(design_url())
         return q
 
     def submit(self, task_id):
@@ -322,6 +352,11 @@ def main():
     upload.add_argument('--module', choices=['voice','video','image','shuziren'], required=True)
     upload.add_argument('--kind', choices=['audio','video','image'], required=True)
     upload.add_argument('--file', required=True)
+    voice = sub.add_parser('upload-voice')
+    voice.add_argument('--module', choices=['vox','qwen'], required=True)
+    voice.add_argument('--name', required=True)
+    voice.add_argument('--text', required=True)
+    voice.add_argument('--file', required=True)
     for command in ('submit','status','download','download-asset','inspect'):
         x = sub.add_parser(command)
         x.add_argument('--asset' if command == 'download-asset' else '--task', required=True)
@@ -344,6 +379,8 @@ def main():
             result = c.voices()
         elif args.cmd == 'upload':
             result = c.upload(args.module,args.kind,args.file)
+        elif args.cmd == 'upload-voice':
+            result = c.upload_voice(args.module,args.name,args.text,args.file)
         elif args.cmd == 'reserve':
             result = c.reserve(json.load(sys.stdin))
         elif args.cmd == 'submit':

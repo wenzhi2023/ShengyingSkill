@@ -9,6 +9,7 @@
 | assets / tasks | 最近最多 100 条记录中的授权项，数组键同命令名 |
 | inspect --task UUID | 云端记录快照 |
 | upload --module video --kind image --file 路径 | 上传并返回素材 id。kind 可为 image、audio、video |
+| upload-voice --module vox --name 名称 --text 样音原文 --file 路径 | 上传音色到我的音色；音频直传 Modal，记录保存到声影 |
 | download-asset --asset UUID --out 路径 | 保存原始素材 |
 | uuid | 离线生成 request_id |
 | reserve | 从 stdin 读一个 JSON 对象，在云端预留，返回 id、status、payload |
@@ -35,13 +36,15 @@
 
 ## 音色设计和我的音色
 
-用 voices 查询未过期的设计音色。设计不需要上传文件。按通用流程获取 request_id，预留并提交一次。例如
+用 voices 查询我的音色（包含设计音色和上传音色）。设计不需要上传文件。按通用流程获取 request_id，预留并提交一次。例如
 
 ```json
 {"request_id":"替换为 uuid 的返回值","module":"vox","name":"绘本老师","prompt":"温柔清亮的成年女声，语速适中，带着好奇和笑意。","text":"推开窗，小松鼠惊喜地发现，昨晚的种子已经开花了！"}
 ```
 
 默认 vox，切换时用 qwen。name、prompt、text 必填，上限分别为 70、500、300 字符。VoxCPM2 自动识别语言，Qwen 可选 language 为 Auto、Chinese 或 English。设计音色长期保留，直到用户主动删除。普通作品、上传素材保留 7 天。
-复用时须同时授权来源与目标模块。voice 用 voice_task_id 替代 audio_id，reference_text 取原任务 sample_text，核实与样音一致，录音限 3–30 秒。video 选 reference_to_video，传 voice_task_id，样音排在 audio_ids 之后，共最多 3 条音频，每条至少 2 秒，合计不超过 15 秒，总素材最多 12 个。不要将链接写入参数。
+网页和桌面端可在「我的音色」上传 3–30 秒的 WAV 或 MP3 样音，并填写名称和样音原文；上传音色长期保留，同样通过 voice_task_id 复刻。
+Skill 使用 `upload-voice` 执行同样操作，需要创作 Key 和对应 vox/qwen 模块授权。音频由客户端直传所选设计部署的 Modal，D1 元数据经声影保存；上传完成后用 voices 查询。
+复用时须同时授权来源与目标模块。voice 用 voice_task_id 替代 audio_id，reference_text 取原任务 sample_text，核实与样音一致，录音限 3–30 秒。设计音色仅用于声音复刻；video 的多模态参考只使用上传的音频素材，不接受 voice_task_id。不要将链接写入参数。
 
 已领取的音色任务可在离线超过 7 天后继续查询。voices 用原编号查询尚未确认的音色，返回 voices 及待确认编号 pending。没有创作授权时使用 tasks 或 inspect。未领取的预留 7 天后过期。不要为确认旧结果创建新任务。
