@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 
 class SafeError(Exception):
     pass
