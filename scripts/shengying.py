@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "1.2.7"
+VERSION = "1.3.0"
 
 class SafeError(Exception):
     pass
@@ -326,6 +326,8 @@ class Client:
 
     def download(self, url, output):
         # Explicit user-selected artifact, never an authoritative metadata cache.
+        if callable(output):
+            return output(self.http, url)
         p = Path(output).resolve()
         created = False
         try:
@@ -362,6 +364,18 @@ def main():
         x.add_argument('--asset' if command == 'download-asset' else '--task', required=True)
         if command.startswith('download'):
             x.add_argument('--out', required=True)
+    drive_parser = sub.add_parser('drive').add_subparsers(dest='op', required=True)
+    for op in ('ls','read','write','upload','download','mkdir','rm','save-task','save-asset'):
+        cmd = drive_parser.add_parser(op)
+        if op in ('upload','save-task','save-asset'):
+            cmd.add_argument('source')
+        cmd.add_argument('remote')
+        if op == 'download':
+            cmd.add_argument('target')
+        if op in ('upload','write'):
+            cmd.add_argument('--overwrite', action='store_true')
+        if op == 'rm':
+            cmd.add_argument('--confirm', action='store_true', required=True)
     args = parser.parse_args()
     try:
         if args.cmd == 'uuid':
@@ -369,7 +383,28 @@ def main():
             print(json.dumps({'request_id': str(uuid.uuid4())}))
             return 0
         c = Client()
-        if args.cmd == 'whoami':
+        if args.cmd == 'drive':
+            import drive
+            credentials = c.cloud('/drive','POST',{})
+            opts = dict(op=args.op, remote=args.remote, overwrite=getattr(args,'overwrite',False))
+            if args.op == 'upload':
+                opts['local'] = args.source
+            if args.op == 'download':
+                opts['local'] = args.target
+            if args.op == 'write':
+                opts['data'] = sys.stdin.buffer.read()
+            if args.op in ('save-task','save-asset'):
+                opts.update(op='write', data=(c.status if args.op=='save-task' else c.save_asset)(args.source, drive.fetch))
+            try:
+                result = drive.run(credentials, **opts)
+                if args.op == 'save-task':
+                    try:
+                        c.cloud('/records/tasks/'+args.source+'/saved','POST',{'path':result['path']})
+                    except SafeError:
+                        result['warning'] = '文件已经保存，创作记录未更新。无需再次生成或上传。'
+            except drive.DriveError as exc:
+                raise SafeError(str(exc)) from None
+        elif args.cmd == 'whoami':
             result = c.cloud('/me')
         elif args.cmd == 'models':
             result = c.models()

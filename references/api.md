@@ -1,6 +1,6 @@
 # 调用约定
 
-从技能根目录执行 `python3 scripts/shengying.py 命令`，Windows 可用 `py -3`。成功返回 JSON，失败退出码非零。无第三方依赖。仅通过安全环境变量 SHENGYING_API_KEY 注入声影智能体密钥。
+从技能根目录执行 `python3 scripts/shengying.py 命令`，Windows 可用 `py -3`。成功返回 JSON，失败退出码非零。仅 drive 命令需要 Modal Python SDK。仅通过安全环境变量 SHENGYING_API_KEY 注入声影智能体密钥。
 
 | 命令 | 用途 |
 |---|---|
@@ -48,3 +48,13 @@ Skill 使用 `upload-voice` 执行同样操作，需要创作 Key 和对应 vox/
 复用时须同时授权来源与目标模块。voice 用 voice_task_id 替代 audio_id，reference_text 取原任务 sample_text，核实与样音一致，录音限 3–30 秒。设计音色仅用于声音复刻；video 的多模态参考只使用上传的音频素材，不接受 voice_task_id。不要将链接写入参数。
 
 已领取的音色任务可在离线超过 7 天后继续查询。voices 用原编号查询尚未确认的音色，返回 voices 及待确认编号 pending。没有创作授权时使用 tasks 或 inspect。未领取的预留 7 天后过期。不要为确认旧结果创建新任务。
+
+## 我的空间
+
+通过 Cline 创建勾选云盘权限的创作 Key。使用 Python 3.10+ 和 `python3 -m pip install modal==1.6.4`。工作区令牌权限可能超出文件范围，撤销声影 Key 不会撤销已获取的 Modal 令牌。首次访问会创建 main 环境的 shengying-drive 卷。以下命令接在 scripts/shengying.py 后面。
+
+- `drive ls /`、`drive mkdir /EP01`
+- `drive upload 本地文件 /EP01/角色.png`、`drive download /EP01/角色.png 新文件.png`
+- `drive read /EP01/进度.md` 读取不超过 2 MB 的 UTF-8 文本。用 `drive write /EP01/进度.md` 从标准输入写入。
+- `drive save-task 任务ID /EP01/成片.mp4`、`drive save-asset 素材ID /EP01/图.png`。单次转存上限 256 MB，超出时下载后上传。不会重新生成。
+- upload 和 write 仅显式指定 --overwrite 时覆盖。多人操作时使用不同文件名，避免并发覆盖。`drive rm /EP01/旧图.png --confirm` 非递归删除，无法撤销。
