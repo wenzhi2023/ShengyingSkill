@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 class SafeError(Exception):
     pass
@@ -127,6 +127,22 @@ class Client:
         with p.open('rb') as f:
             data = self.model(d, '/files?'+query, 'POST', f, {'Content-Type':mime,'Content-Length':str(size)})
         return self.cloud('/records/assets','POST',{'module':module,'kind':kind,'file_id':data['file_id'],'name':p.name,'size':size,'content_type':mime,'deployment_id':d['id']})
+
+    def use_drive(self, module, kind, remote):
+        import drive
+        deployment = self.deployment(module=module)
+        credentials = self.cloud('/drive', 'POST', {})
+        try:
+            asset = drive.run(credentials, op='use', module=module, kind=kind, remote=remote)
+        except drive.DriveError as exc:
+            raise SafeError(str(exc)) from None
+        # Confirm the configured deployment sees the same file before indexing.
+        info = self.model(deployment, '/files/' + asset['file_id'])
+        if (info.get('file_id'), info.get('size_bytes'), info.get('content_type')) != (
+                asset['file_id'], asset['size'], asset['content_type']):
+            raise SafeError('工作区与模型部署的素材信息不匹配')
+        return self.cloud('/records/assets', 'POST', dict(asset, module=module, kind=kind,
+                                                          deployment_id=deployment['id']))
 
     def upload_voice(self, module, name, text, file):
         if module not in ('vox', 'qwen'):
@@ -365,6 +381,10 @@ def main():
         if command.startswith('download'):
             x.add_argument('--out', required=True)
     drive_parser = sub.add_parser('drive').add_subparsers(dest='op', required=True)
+    use = drive_parser.add_parser('use')
+    use.add_argument('remote')
+    use.add_argument('--module', choices=['voice','image','video','shuziren'], required=True)
+    use.add_argument('--kind', choices=['audio','image','video'], required=True)
     for op in ('ls','read','write','upload','download','mkdir','rm','save-task','save-asset'):
         cmd = drive_parser.add_parser(op)
         if op in ('upload','save-task','save-asset'):
@@ -383,7 +403,9 @@ def main():
             print(json.dumps({'request_id': str(uuid.uuid4())}))
             return 0
         c = Client()
-        if args.cmd == 'drive':
+        if args.cmd == 'drive' and args.op == 'use':
+            result = c.use_drive(args.module, args.kind, args.remote)
+        elif args.cmd == 'drive':
             import drive
             credentials = c.cloud('/drive','POST',{})
             opts = dict(op=args.op, remote=args.remote, overwrite=getattr(args,'overwrite',False))

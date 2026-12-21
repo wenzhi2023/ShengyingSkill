@@ -51,10 +51,13 @@ Skill 使用 `upload-voice` 执行同样操作，需要创作 Key 和对应 vox/
 
 ## 我的空间
 
-通过 Cline 创建勾选云盘权限的创作 Key。使用 Python 3.10+ 和 `python3 -m pip install modal==1.6.4`。工作区令牌权限可能超出文件范围，撤销声影 Key 不会撤销已获取的 Modal 令牌。首次访问会创建 main 环境的 shengying-drive 卷。以下命令接在 scripts/shengying.py 后面。
+通过 Cline 创建勾选云盘权限的创作 Key。使用 Python 3.10+ 和 `python3 -m pip install modal==1.6.4 Pillow==12.2.0 av==16.1.0`。工作区令牌权限可能超出文件范围，撤销声影 Key 不会撤销已获取的 Modal 令牌。首次访问会创建 main 环境的 shengying-drive 卷。以下命令接在 scripts/shengying.py 后面。
 
 - `drive ls /`、`drive mkdir /EP01`
 - `drive upload 本地文件 /EP01/角色.png`、`drive download /EP01/角色.png 新文件.png`
+- 上传图片、视频或转存成品时，本地从原件生成 JPEG 小图，和原文件一起写入同一 Volume。保留目录 `/.shengying-thumbnails-v1/` 由工具管理。已有文件不会自动下载补图。返回 warning 时原件已保存，不要重复上传或重新生成。音频不生成缩略图。
+- `drive use /EP01/角色.png --module video --kind image` 在目标模型的 Modal 工作区内创建 7 天素材副本，原文件不变。返回值的 `id` 与 upload 返回的素材 ID 用法一致。每次引用都会新建副本，同一模型同一版本的素材有效期内可直接复用该 ID。
+- `--module voice` 支持 audio（WAV、MP3），image 支持 image（PNG、JPEG、WebP），shuziren 支持 audio（WAV、MP3）和 video（MP4、MOV），video 支持上述全部格式以及 M4A、FLAC、OGG 音频。仍需满足模型的大小和时长要求。
 - `drive read /EP01/进度.md` 读取不超过 2 MB 的 UTF-8 文本。用 `drive write /EP01/进度.md` 从标准输入写入。
 - `drive save-task 任务ID /EP01/成片.mp4`、`drive save-asset 素材ID /EP01/图.png`。单次转存上限 256 MB，超出时下载后上传。不会重新生成。
 - upload 和 write 仅显式指定 --overwrite 时覆盖。多人操作时使用不同文件名，避免并发覆盖。`drive rm /EP01/旧图.png --confirm` 非递归删除，无法撤销。
