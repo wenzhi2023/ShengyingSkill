@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """D1 metadata + direct Modal media. Credentials live only in process memory."""
 import argparse
+import http.client
+from concurrent.futures import ThreadPoolExecutor
 import json
 import mimetypes
 import os
@@ -13,7 +15,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 class SafeError(Exception):
     pass
@@ -40,14 +42,20 @@ class Client:
             data = json.dumps(data).encode()
             h['Content-Type'] = 'application/json'
         req = urllib.request.Request(url, data=data, headers=h, method=method)
-        try:
-            with self.http.open(req, timeout=120) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as exc:
-            # Never expose request headers, signed URLs or upstream body secrets.
-            raise SafeError(f'接口返回 HTTP {exc.code}；提交失败时只查询原任务，不要重新生成') from None
-        except (OSError, ValueError):
-            raise SafeError('网络或响应异常；提交结果可能待确认，只查询原任务') from None
+        # Only replay read-only requests. Claims, uploads and inference are single-shot.
+        reading = method == 'GET' and data is None
+        for attempt in range(2 if reading else 1):
+            try:
+                with self.http.open(req, timeout=30 if reading else 120) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if not reading or attempt or exc.code not in (408, 502, 503, 504):
+                    raise SafeError(f'接口返回 HTTP {exc.code}，请核对权限或原任务状态') from None
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                if not reading or attempt or isinstance(exc, ValueError):
+                    raise SafeError('网络或响应异常，涉及提交时只查询原任务，勿重新生成') from None
+            time.sleep(0.35)
 
     def cloud(self, path, method='GET', data=None):
         return self.request(self.base+'/api/agent'+path, method, data, self.key)
@@ -79,23 +87,30 @@ class Client:
             raise SafeError('模型返回了无效或过期的下载链接')
         return url
 
-    def models(self):
-        rows = self.cloud('/config')['deployments']
-        result = {}
-        for row in rows:
-            module = row['module']
-            if module in result:
-                continue
-            d = self.deployment(module=module)
+    def models(self, selected=None):
+        if getattr(self, 'config', None) is None:
+            self.config = self.cloud('/config')
+        modules = list(dict.fromkeys(r['module'] for r in self.config['deployments']))
+        if selected:
+            modules = [selected]
+        targets = [(m, self.deployment(module=m)) for m in modules]
+
+        def probe(pair):
+            module, d = pair
             try:
                 health = self.model(d, '/health')
-                result[module] = {k: health[k] for k in (
+                if not isinstance(health, dict):
+                    raise SafeError('模型状态响应异常')
+                result = {k: health[k] for k in (
                     'client_task_id', 'voice_design', 'image_to_image', 'multi_reference',
                     'max_reference_images', 'generation_modes', 'task_types', 'durations', 'aspect_ratios') if k in health}
-                result[module]['reachable'] = True
+                result['reachable'] = True
+                return module, result
             except SafeError:
-                result[module] = {'reachable': False}
-        return {'models': result}
+                return module, {'reachable': False}
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            return {'models': dict(pool.map(probe, targets))}
 
     def asset_url(self, a):
         source = self.deployment(deployment_id=a['deployment_id'])
@@ -217,8 +232,11 @@ class Client:
             if data.get('task_id') != sample['modal_id'] or data.get('status') != 'completed':
                 raise SafeError('音色状态异常')
             return self.signed(data['audio_url'],source)
-        assets = {x['id']:x for x in self.cloud('/records/assets')['assets']}
+        assets = None
         def asset(id):
+            nonlocal assets
+            if assets is None:
+                assets = {x['id']:x for x in self.cloud('/records/assets')['assets']}
             a = assets.get(id)
             if not a or a['module'] != t['module']:
                 raise SafeError('素材不存在或已过期')
@@ -267,14 +285,19 @@ class Client:
                 if src in p and p['task_type'] == ('image_to_video' if src == 'image_id' else 'first_last_frame'):
                     q[dest] = url(p[src])
             if p['task_type'] == 'reference_to_video':
-                for dest,src in [('reference_image_urls','image_ids'),('reference_video_urls','video_ids'),('reference_audio_urls','audio_ids')]:
-                    q[dest] = [url(x) for x in p.get(src,[])]
+                groups = [('reference_image_urls','image_ids'),('reference_video_urls','video_ids'),('reference_audio_urls','audio_ids')]
+                ids = list(dict.fromkeys(x for _,src in groups for x in p.get(src,[])))
+                inputs = [asset(x) for x in ids]
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    urls = dict(zip(ids, pool.map(self.asset_url, inputs)))
+                for dest,src in groups:
+                    q[dest] = [urls[x] for x in p.get(src,[])]
         return q
 
     def submit(self, task_id):
         t = self.task(task_id)
         if t['status'] != 'reserved':
-            return self.status(task_id)  # Recovery is GET-only at Modal.
+            return self._sync_status(task_id, t)  # Recovery is GET-only at Modal.
         d = self.deployment(deployment_id=t['deployment_id'])
         health = self.model(d, '/health')
         p = t['payload']
@@ -289,10 +312,13 @@ class Client:
         if not health.get('client_task_id'):
             raise SafeError('管理员需先更新模型，以支持稳定任务编号')
         q = self.submission(t, d)  # Resolve and validate materials before claiming.
-        claim = self.cloud('/records/tasks/'+task_id+'/claim','POST',{})
-        t = claim['task']
-        if not claim['should_submit']:
-            return t
+        try:
+            claim = self.cloud('/records/tasks/'+task_id+'/claim','POST',{})
+            t = claim['task']
+            if not claim['should_submit']:
+                return t
+        except (SafeError, KeyError, TypeError):
+            raise SafeError('任务 '+task_id+' 领取结果待确认，请先用 status 查询原任务') from None
         q['task_id' if t['module'] == 'image' else 'client_task_id'] = t['modal_id']
         try:
             data = self.model(d, self.route(t['module']), 'POST', q)
@@ -324,7 +350,9 @@ class Client:
         return {'voices':voices,'pending':pending}
 
     def status(self, task_id, download=None):
-        t = self.task(task_id)
+        return self._sync_status(task_id, self.task(task_id), download)
+
+    def _sync_status(self, task_id, t, download=None):
         if not t.get('modal_id') or t['status'] in ('failed','expired','deleted'):
             if download:
                 raise SafeError('任务尚无可下载结果')
@@ -344,7 +372,7 @@ class Client:
         # Explicit user-selected artifact, never an authoritative metadata cache.
         if callable(output):
             return output(self.http, url)
-        p = Path(output).resolve()
+        p = Path(output).absolute()
         created = False
         try:
             # Open first so an existing user's file is never modified or deleted.
@@ -352,10 +380,15 @@ class Client:
                 created = True
                 with self.http.open(urllib.request.Request(url),timeout=120) as response:
                     import shutil
+                    expected = response.headers.get('Content-Length')
                     shutil.copyfileobj(response,f,1024*1024)
-        except Exception:
+                    if not f.tell() or (expected is not None and f.tell() != int(expected)):
+                        raise SafeError('下载不完整')
+        except BaseException as exc:
             if created:
                 p.unlink(missing_ok=True)
+            if not isinstance(exc, Exception):
+                raise
             raise SafeError('下载失败或目标已存在；不会重新生成') from None
         return {'saved_to':str(p)}
 
@@ -364,7 +397,8 @@ def main():
     parser = argparse.ArgumentParser(description="声影通用创作工具")
     parser.add_argument('--version', action='version', version=VERSION)
     sub = parser.add_subparsers(dest='cmd', required=True)
-    for command in ('whoami', 'models', 'assets', 'tasks', 'voices', 'uuid', 'reserve'):
+    sub.add_parser('models').add_argument('--module', choices=['voice','video','image','shuziren','vox','qwen'])
+    for command in ('whoami', 'assets', 'tasks', 'voices', 'uuid', 'reserve'):
         sub.add_parser(command)
     upload = sub.add_parser('upload')
     upload.add_argument('--module', choices=['voice','video','image','shuziren'], required=True)
@@ -390,6 +424,8 @@ def main():
         if op in ('upload','save-task','save-asset'):
             cmd.add_argument('source')
         cmd.add_argument('remote')
+        if op == 'ls':
+            cmd.add_argument('more', nargs='*')
         if op == 'download':
             cmd.add_argument('target')
         if op in ('upload','write'):
@@ -403,12 +439,18 @@ def main():
             print(json.dumps({'request_id': str(uuid.uuid4())}))
             return 0
         c = Client()
+        if args.cmd in ('download', 'download-asset') and os.path.lexists(args.out):
+            raise SafeError('目标已存在，请更换文件名')
+        if args.cmd == 'drive' and args.op == 'download' and os.path.lexists(args.target):
+            raise SafeError('目标已存在，请更换文件名')
         if args.cmd == 'drive' and args.op == 'use':
             result = c.use_drive(args.module, args.kind, args.remote)
         elif args.cmd == 'drive':
             import drive
             credentials = c.cloud('/drive','POST',{})
             opts = dict(op=args.op, remote=args.remote, overwrite=getattr(args,'overwrite',False))
+            if args.op == 'ls' and args.more:
+                opts.update(op='list_many', names=[args.remote, *args.more])
             if args.op == 'upload':
                 opts['local'] = args.source
             if args.op == 'download':
@@ -429,7 +471,7 @@ def main():
         elif args.cmd == 'whoami':
             result = c.cloud('/me')
         elif args.cmd == 'models':
-            result = c.models()
+            result = c.models(args.module)
         elif args.cmd in ('assets','tasks'):
             result = c.cloud('/records/'+args.cmd)
         elif args.cmd == 'voices':

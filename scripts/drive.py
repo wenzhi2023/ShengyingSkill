@@ -241,6 +241,19 @@ def use_file(client, remote, module, kind):
 def run(credentials, connection=None, **options):
     session = connection or Connection()
     try:
+        if options.get('op') == 'list_many':
+            from concurrent.futures import ThreadPoolExecutor
+            names = options['names']
+            if not isinstance(names, list) or not 1 <= len(names) <= 16:
+                raise DriveError('一次可读取 1–16 个目录')
+            paths = [path(n) for n in names]
+            volume = session.connect(credentials)
+            # Resolve the lazy SDK handle once before sharing it with readers.
+            volume.hydrate(client=session.client)
+            unique = list(dict.fromkeys(paths))
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = dict(zip(unique, pool.map(lambda n: execute(volume, 'ls', n), unique)))
+            return {'directories': [results[n] for n in paths]}
         if options.get('op') == 'thumbnails':
             from concurrent.futures import ThreadPoolExecutor
             names = options['names']
@@ -253,6 +266,10 @@ def run(credentials, connection=None, **options):
         if options.get('op') == 'use':
             session.connect(credentials)
             return use_file(session.client, options['remote'], options['module'], options['kind'])
+        if options.get('op') == 'preload':
+            # Login must never create an unused volume.
+            volume = session.connect(credentials, warmup=True)
+            return execute(volume, op='ls', remote='/') if volume is not None else {'missing': True}
         if options.get('op') == 'warmup':
             session.connect(credentials, warmup=True)
             return {'ok': True}
@@ -274,9 +291,12 @@ def run(credentials, connection=None, **options):
 def fetch(opener, url):
     with opener.open(url, timeout=180) as response:
         limit = 256 * 1024 * 1024
+        expected = response.headers.get('Content-Length')
         data = response.read(limit + 1)
         if len(data) > limit:
             raise DriveError('超过 256 MB，请先下载再上传')
+        if not data or (expected is not None and len(data) != int(expected)):
+            raise DriveError('转存数据不完整')
         return data
 
 

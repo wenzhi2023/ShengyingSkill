@@ -5,7 +5,7 @@
 | 命令 | 用途 |
 |---|---|
 | whoami | 用户及 key.profile、key.modules、有效期 |
-| models | 已部署模块的可达性及能力，可能唤醒服务 |
+| models [--module video] | 只检查指定模块，省略时最多并发检查 3 个服务，可能唤醒服务 |
 | assets / tasks | 最近最多 100 条记录中的授权项，数组键同命令名 |
 | inspect --task UUID | 云端记录快照 |
 | upload --module video --kind image --file 路径 | 上传并返回素材 id。kind 可为 image、audio、video |
@@ -16,6 +16,8 @@
 | submit --task UUID | 领取一次并提交，可能产生费用 |
 | status --task UUID | 查询并同步进度，不提交推理 |
 | download --task UUID --out 路径 | 刷新链接并保存成品，不覆盖文件 |
+
+只读 JSON 查询在遇到短暂网络错误或 HTTP 408、502、503、504 时最多自动重试一次。上传、预留、领取、推理提交和状态写入不自动重试。领取或提交中断后按原任务编号查询。下载会检查非空和服务端声明的长度，失败时清理本次创建的文件，可按原编号重新下载。
 
 ## 预留示例
 
@@ -51,9 +53,10 @@ Skill 使用 `upload-voice` 执行同样操作，需要创作 Key 和对应 vox/
 
 ## 我的空间
 
-通过 Cline 创建勾选云盘权限的创作 Key。使用 Python 3.10+ 和 `python3 -m pip install modal==1.6.4 Pillow==12.2.0 av==16.1.0`。工作区令牌权限可能超出文件范围，撤销声影 Key 不会撤销已获取的 Modal 令牌。首次访问会创建 main 环境的 shengying-drive 卷。以下命令接在 scripts/shengying.py 后面。
+在 Cline 账号设置中创建的新版 Key 默认拥有全部模型和云盘权限。使用旧 Key 时请确认具备创作和云盘权限。使用 Python 3.10+ 和 `python3 -m pip install modal==1.6.4 Pillow==12.2.0 av==16.1.0`。工作区令牌权限可能超出文件范围，撤销声影 Key 不会撤销已获取的 Modal 令牌。首次访问会创建 main 环境的 shengying-drive 卷。以下命令接在 scripts/shengying.py 后面。
 
-- `drive ls /`、`drive mkdir /EP01`
+- `drive ls /` 返回 path 和 items。已知多个路径时用 `drive ls / /EP01 /EP01/角色`，一次最多 16 个，按参数顺序返回 directories 数组。单次调用共享连接，最多并发读取 4 个目录，重复路径只读取一次。整批失败可分别查询。
+- `drive mkdir /EP01` 创建目录。
 - `drive upload 本地文件 /EP01/角色.png`、`drive download /EP01/角色.png 新文件.png`
 - 上传图片、视频或转存成品时，本地从原件生成 JPEG 小图，和原文件一起写入同一 Volume。保留目录 `/.shengying-thumbnails-v1/` 由工具管理。已有文件不会自动下载补图。返回 warning 时原件已保存，不要重复上传或重新生成。音频不生成缩略图。
 - `drive use /EP01/角色.png --module video --kind image` 在目标模型的 Modal 工作区内创建 7 天素材副本，原文件不变。返回值的 `id` 与 upload 返回的素材 ID 用法一致。每次引用都会新建副本，同一模型同一版本的素材有效期内可直接复用该 ID。
