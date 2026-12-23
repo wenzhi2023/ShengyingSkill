@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 class SafeError(Exception):
     pass
@@ -44,13 +44,21 @@ class Client:
         req = urllib.request.Request(url, data=data, headers=h, method=method)
         # Only replay read-only requests. Claims, uploads and inference are single-shot.
         reading = method == 'GET' and data is None
+        # Only retry 500 on idempotent reference lookups. Never include the
+        # actual URL, query, response body or authorization in diagnostics.
+        reference = reading and re.fullmatch(r'/files/[^/]+', urllib.parse.urlsplit(url).path)
+        transient = (408, 502, 503, 504) + ((500,) if reference else ())
         for attempt in range(2 if reading else 1):
             try:
                 with self.http.open(req, timeout=30 if reading else 120) as response:
                     return json.load(response)
             except urllib.error.HTTPError as exc:
                 exc.close()
-                if not reading or attempt or exc.code not in (408, 502, 503, 504):
+                if not reading or attempt or exc.code not in transient:
+                    if reference:
+                        hint = {410: '素材不可用，请核对原件和有效期', 401: '请核对模型服务授权'}.get(
+                            exc.code, '素材查询失败，请先查询原任务状态')
+                        raise SafeError(f'GET /files/{{file_id}} 返回 HTTP {exc.code}，{hint}') from None
                     raise SafeError(f'接口返回 HTTP {exc.code}，请核对权限或原任务状态') from None
             except (OSError, http.client.HTTPException, ValueError) as exc:
                 if not reading or attempt or isinstance(exc, ValueError):
