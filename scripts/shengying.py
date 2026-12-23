@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 
 class SafeError(Exception):
     pass
@@ -24,11 +24,33 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
+def load_api_key():
+    source = 'SHENGYING_API_KEY'
+    key = os.environ.get(source)
+    if not key:
+        for folder in ('shengying', 'shengying-h3'):
+            source = f'~/.config/{folder}/config.json'
+            try:
+                with Path(source).expanduser().open(encoding='utf-8-sig') as stream:
+                    if os.name == 'posix' and os.fstat(stream.fileno()).st_mode & 0o077:
+                        raise SafeError(f'{source} 权限过宽，请设为 0600')
+                    config = json.load(stream)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, RecursionError):
+                raise SafeError(f'无法读取 {source}，请检查权限和 JSON 格式') from None
+            key = config.get('api_key') if isinstance(config, dict) else None
+            break
+        else:
+            raise SafeError('请配置 SHENGYING_API_KEY 或 ~/.config/shengying/config.json 的 api_key')
+    if not isinstance(key, str) or not re.fullmatch(r'syak_[a-f0-9]{64}', key):
+        raise SafeError(f'{source} 中的声影 API Key 无效')
+    return key
+
+
 class Client:
     def __init__(self):
-        self.key = os.environ.get('SHENGYING_API_KEY', '')
-        if not re.fullmatch(r'syak_[a-f0-9]{64}', self.key):
-            raise SafeError('请在安全环境变量 SHENGYING_API_KEY 中配置平台 API Key')
+        self.key = load_api_key()
         self.base = 'https://modalweb.y8h.top'
         self.http = urllib.request.build_opener(NoRedirect())
         self.http.addheaders = [('User-Agent', 'ShengyingSkill/' + VERSION)]

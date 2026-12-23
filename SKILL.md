@@ -2,14 +2,14 @@
 name: shengying
 description: 使用声影账号查询授权模型、素材与作品，管理我的空间中的长期云端文件和项目目录，上传和下载媒体，设计音色、复用我的音色，调用声音合成、图片生成与编辑、H3 视频、数字人口播，查询或恢复已有任务。供用户直接使用或由其他创作技能调用。
 metadata:
-  version: "1.6.1"
+  version: "1.7.0"
 ---
 
 # 声影
 
 使用本目录的 Python 3.10+ 脚本 `scripts/shengying.py`。其他技能也可按 [命令与参数](references/api.md) 调用同一脚本，按 JSON 返回值处理。保留调用方提供的素材、提示词、模式和输出位置，不自动追加创作、剪辑或部署步骤。
 
-1. 从运行环境读取唯一凭据 `SHENGYING_API_KEY`。缺少时指导用户在声影 Cline「账号设置 → 智能体 API Key」创建并通过智能体的安全环境变量配置。禁止在对话、命令参数、文件或日志中填入密钥。先用 `whoami` 核对授权。只读 Key 仅允许 whoami、assets、tasks、inspect。创作需要对应模型已部署并授权。
+1. 直接运行脚本，按顺序使用非空环境变量 `SHENGYING_API_KEY`、`~/.config/shengying/config.json`、旧版 `~/.config/shengying-h3/config.json` 的凭据。配置文件只读 `api_key`，仅文件缺失时查下一处。缺少时指导用户在声影 Cline「账号设置 → 智能体 API Key」创建并安全配置。禁止展示凭据或把密钥写入聊天、命令参数、日志、项目和发布包。先用 `whoami` 核对授权。只读 Key 仅允许 whoami、assets、tasks、inspect。创作需要对应模型已部署并授权。
 2. 查询历史用 tasks 或 inspect。实际生成前查 assets 复用同模块素材，必要时 upload。只检查需要的模型，例如 `models --module video`。仅在需要全量检查时使用 `models`，避免唤醒无关服务。用户只要求方案、估算或查询时不要提交生成。
 3. 生成时用 uuid 创建一次请求号，按参数表将 JSON 经标准输入传给 reserve。返回的 id 是云端任务编号。核对返回 payload 与本次请求一致后，只有明确需要新生成且状态 reserved 才执行 submit。不得本地缓存业务数据。
 4. 中断或超时后用原编号 status 查询，必要时从 tasks 找回。预留响应丢失可用相同 request_id 和完全相同的参数恢复预留。不得换号重试。每 10–15 秒查询，completed 后用 download 保存至未占用的目标。failed、expired、deleted 停止，uncertain 或持续网络异常只查询原任务，报告编号及待确认状态。

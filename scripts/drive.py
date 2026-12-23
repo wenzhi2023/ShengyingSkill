@@ -180,7 +180,7 @@ class Connection:
             except Exception:
                 pass  # Never turn a successful write into a retryable error.
 
-    def connect(self, credentials, warmup=False):
+    def authenticated_client(self, credentials):
         import modal
         from modal.config import config
         if config['server_url'] != 'https://api.modal.com,https://api.modal2.com':
@@ -190,6 +190,11 @@ class Connection:
             self.close()
             self.client = modal.Client.from_credentials(*binding[1:])
             self.binding = binding
+        return self.client
+
+    def connect(self, credentials, warmup=False):
+        import modal
+        self.authenticated_client(credentials)
         if self.volume is None:
             volume = modal.Volume.from_name('shengying-drive', client=self.client,
                                             environment_name='main', create_if_missing=not warmup)
@@ -241,6 +246,12 @@ def use_file(client, remote, module, kind):
 def run(credentials, connection=None, **options):
     session = connection or Connection()
     try:
+        if options.get('op') == 'credits':
+            import modal
+            client = session.authenticated_client(credentials)
+            summary = modal.Workspace.from_context(client=client).billing.summary()
+            used = abs(summary.adjustments['Credits'])
+            return {'used': format(used, '.2f')}
         if options.get('op') == 'list_many':
             from concurrent.futures import ThreadPoolExecutor
             names = options['names']

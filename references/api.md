@@ -1,6 +1,14 @@
 # 调用约定
 
-从技能根目录执行 `python3 scripts/shengying.py 命令`，Windows 可用 `py -3`。成功返回 JSON，失败退出码非零。仅 drive 命令需要 Modal Python SDK。仅通过安全环境变量 SHENGYING_API_KEY 注入声影智能体密钥。
+从技能根目录执行 `python3 scripts/shengying.py 命令`，Windows 可用 `py -3`。成功返回 JSON，失败退出码非零。仅 drive 命令需要 Modal Python SDK。
+
+每次启动按以下顺序读取凭据，遇到格式错误或权限错误即停止。
+
+1. 非空环境变量 `SHENGYING_API_KEY`，适合给单个智能体指定独立授权。
+2. `~/.config/shengying/config.json` 的 `api_key` 字段。
+3. 新文件不存在时兼容 `~/.config/shengying-h3/config.json` 的同名字段。
+
+只在可信设备上共享。macOS 和 Linux 的配置文件用 0600，目录建议 0700。更换共享 Key 时更新新文件的字段，下一次调用即生效。已设置环境变量的进程须更新或取消覆盖。先运行 `whoami` 核对授权，再撤销旧 Key。不要将本地配置打包或提交。
 
 | 命令 | 用途 |
 |---|---|
