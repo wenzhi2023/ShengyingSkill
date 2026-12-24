@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D1 metadata + direct Modal media. Credentials live only in process memory."""
+"""Modal SDK record reads + direct Modal media. Credentials live only in process memory."""
 import argparse
 import http.client
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 
 class SafeError(Exception):
     pass
@@ -69,6 +69,8 @@ class Client:
         self.http = urllib.request.build_opener(NoRedirect())
         self.http.addheaders = [('User-Agent', 'ShengyingSkill/' + VERSION)]
         self.config = None
+        self.index_session = None
+        self.index_auth = None
 
     def request(self, url, method='GET', data=None, key=None, headers=None):
         h = dict(headers or {})
@@ -102,7 +104,22 @@ class Client:
             time.sleep(0.35)
 
     def cloud(self, path, method='GET', data=None):
-        return self.request(self.base+'/api/agent'+path, method, data, self.key)
+        if not path.startswith('/records/'):
+            return self.request(self.base+'/api/agent'+path, method, data, self.key)
+        import drive
+        if self.config is None:
+            self.config = self.cloud('/config')
+        if self.index_auth is None:
+            self.index_auth = self.cloud('/drive', 'POST', {})
+            self.index_session = drive.Connection()
+        route = path[len('/records'):]
+        request = dict(owner=self.config['user']['id'], route=route,
+                       deployments={d['id']:d['module'] for d in self.config['deployments']})
+        request.update(method=method, query=data, source='agent')
+        try:
+            return drive.run(self.index_auth, connection=self.index_session, op='records', request=request)
+        except drive.DriveError as exc:
+            raise SafeError(str(exc)) from None
 
     def deployment(self, module=None, deployment_id=None):
         if self.config is None:
@@ -408,7 +425,7 @@ class Client:
                     continue
             if t['status'] == 'completed' and t['expires_at'] > time.time()*1000:
                 voices.append(t)
-            elif t['status'] not in ('failed','expired','deleted'):
+            elif t['status'] not in ('completed','failed','expired','deleted'):
                 pending.append(t['id'])
         return {'voices':voices,'pending':pending}
 

@@ -1,4 +1,4 @@
-"""Shared Skill / Tauri Volume adapter. JSON messages with optional binary preview frames."""
+"""Shared Skill / Tauri Volume and Dict adapter. JSON messages with optional binary preview frames."""
 import io
 import json
 import sys
@@ -169,11 +169,11 @@ class Connection:
     """One desktop session. Never share SDK clients between bindings."""
 
     def __init__(self):
-        self.binding = self.client = self.volume = None
+        self.binding = self.client = self.volume = self.records = None
 
     def close(self):
         client = self.client
-        self.binding = self.client = self.volume = None
+        self.binding = self.client = self.volume = self.records = None
         if client is not None:
             try:
                 client.close()
@@ -238,9 +238,227 @@ def sign_file(client, remote, module=None, kind=None):
     return result
 
 
+RECORD_DICT = 'shengying-records'
+WEEK = 7 * 86400000
+STAGES = {'submitting':0, 'queued':1, 'preparing':2, 'downloading':2, 'waiting_gpu':3,
+          'loading':4, 'processing':5, 'generating':5, 'uploading':6, 'saving':7}
+FINAL = {'completed', 'expired', 'failed'}
+MEDIA_FIELDS = set('format mime_type duration_seconds sample_rate channels size_bytes width height fps frame_count video_codec has_audio audio_sample_rate audio_channels audio_codec'.split())
+
+
+def metadata(data):
+    return {k:v for k,v in data.items() if k in MEDIA_FIELDS and isinstance(v,(str,int,float))}
+
+
+def record_index(client, owner, deployments, route, query=None, method='GET', source='desktop', session=None):
+    """One immutable reservation and one atomic submission right per request.
+    Separate keys keep late status writes from undoing completion, save or delete.
+    """
+    import modal
+    import re
+    import time
+    import uuid
+    from datetime import datetime, timezone, timedelta
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not isinstance(owner, str) or not owner or ':' in owner:
+        raise DriveError('缺少记录归属')
+    index = session.records if session is not None else None
+    if index is None:
+        index = modal.Dict.from_name(RECORD_DICT, client=client, environment_name='main', create_if_missing=True)
+        if session is not None:
+            session.records = index
+    prefix = 'v1:' + owner + ':'
+    now = int(time.time()*1000)
+    p = query or {}
+    parts = route.strip('/').split('/')
+    resource = 'tasks' if parts[0]=='voices' else parts[0]
+    page = route=='/assets/page'
+    rid = parts[1] if len(parts)>1 and not page else ''
+    action = parts[2] if len(parts)>2 else ''
+    if resource not in ('tasks','assets','library') or (rid and not re.fullmatch('[a-f0-9-]{36}',rid)):
+        raise DriveError('记录路径无效')
+
+    def key(kind, identity):
+        return prefix+kind+':'+identity
+
+    def visible(row):
+        return row and row.get('module') and deployments.get(row.get('deployment_id')) == row['module']
+
+    def assemble(kind, identity, data):
+        row = data.get(key(kind, identity))
+        if not visible(row):
+            return None
+        row = dict(row)
+        if kind=='tasks':
+            if data.get(key('claim',identity)):
+                row.update(status='submitting',modal_id=identity.replace('-',''))
+                row.update(data.get(key('progress',identity)) or {})
+                row.update(data.get(key('final',identity)) or {})
+            row['drive_path'] = data.get(key('saved',identity))
+            if row['expires_at']<=now and row['status']!='failed':
+                row['status']='expired'
+        elif row['expires_at']<=now:
+            return None
+        return row
+
+    def lookup(kind, identity):
+        kinds = [kind]
+        if kind=='tasks':
+            kinds += ['claim','progress','final','saved']
+        keys = [key(k,identity) for k in kinds]
+        with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+            row = assemble(kind,identity,dict(zip(keys,pool.map(index.get,keys))))
+        if not row:
+            raise DriveError('记录不存在、已删除或部署不可用')
+        return row
+
+    if not rid and method=='POST' and not page:
+        module = p['module']
+        dep = p['deployment_id']
+        if not visible(p):
+            raise DriveError('部署配置已变化，请刷新')
+        row = dict(module=module,deployment_id=dep,created_at=now,expires_at=now+WEEK)
+        if route=='/assets':
+            if module not in ('voice','video','image','shuziren') or p['kind'] not in ('audio','image','video'):
+                raise DriveError('素材类型无效')
+            if not re.fullmatch(r'[a-f0-9]{32}(?:\.(?:wav|mp3|mp4|mov|png|jpg|jpeg|webp|m4a|flac|ogg))?',p['file_id']):
+                raise DriveError('文件编号无效')
+            token = 'asset:'+dep+':'+p['file_id']
+            row.update({k:p[k] for k in ('name','kind','file_id','size','content_type')})
+        else:
+            upload = route=='/voices'
+            if upload:
+                if module not in ('vox','qwen') or not re.fullmatch('[a-f0-9]{32}',p['task_id']):
+                    raise DriveError('音色信息无效')
+                token = 'voice:'+dep+':'+p['task_id']
+                payload = dict(uploaded_voice=True,name=p['name'],text=p['text'])
+            else:
+                try:
+                    token = 'request:'+str(uuid.UUID(p['request_id']))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    raise DriveError('提交标识无效') from None
+                payload = p
+            title = str(p.get('name') or p.get('text') or p.get('prompt') or '数字人口播').strip()[:70]
+            if module=='shuziren':
+                ref = p.get('audio_id') or p.get('audio_url')
+                name = ''
+                if isinstance(ref,dict):
+                    name = ref.get('path','')
+                    if ref.get('task_id'):
+                        name = lookup('tasks',ref['task_id'])['title']
+                    ref = ref.get('asset_id')
+                if ref and re.fullmatch('[a-f0-9-]{36}',ref):
+                    name = lookup('assets',ref)['name']
+                stamp = datetime.fromtimestamp(now/1000,timezone(timedelta(hours=8))).strftime('%Y%m%d_%H%M%S')
+                base = re.sub(r'\.(wav|mp3)$','',name.replace(chr(92),'/').split('/')[-1],flags=re.I)
+                base = re.sub(r'[\x00-\x1f\x7f<>:"|?*]','_',base).rstrip('. ').strip()
+                title = (base[:54] or '数字人口播')+'_'+stamp
+            row.update(status='reserved',payload=payload,title=title,error=None,modal_id=None,
+                       metadata=None,completed_at=None,result_url=None,client_source=source,drive_path=None)
+            if module in ('vox','qwen'):
+                row.update(sample_text=p['text'],recoverable=False)
+            if upload:
+                row.update(uploaded_voice=True,status='completed',completed_at=now,
+                           modal_id=p['task_id'],metadata=metadata(p['audio']))
+        identity = str(uuid.uuid5(uuid.NAMESPACE_URL,prefix+token))
+        row['id'] = identity
+        if index.put(key(resource,identity),row,skip_if_exists=True):
+            return row
+        old = lookup(resource,identity)
+        if old['deployment_id']!=dep or (route=='/tasks' and old['payload']!=payload):
+            raise DriveError('提交标识已用于其他请求')
+        return old
+
+    if rid:
+        row = lookup(resource,rid)
+        status = row.get('status')
+        if method=='GET':
+            return row
+        if method=='DELETE':
+            if resource=='tasks' and status not in FINAL|{'uncertain'}:
+                raise DriveError('进行中的任务不能删除')
+            # Keep the reservation occupied without retaining the original payload.
+            index.put(key(resource,rid),{'deleted':True})
+            return {'ok':True}
+        if action=='saved':
+            if status!='completed' or not p['path'].startswith('/') or '..' in p['path'].split('/'):
+                raise DriveError('无效的转存记录')
+            index.put(key('saved',rid),p['path'])
+            return {'ok':True}
+        if action=='claim':
+            granted = status=='reserved' and index.put(key('claim',rid),True,skip_if_exists=True)
+            if granted:
+                row.update(status='submitting',modal_id=rid.replace('-',''))
+            elif status=='reserved':
+                row = lookup(resource,rid)
+            return dict(task=row,should_submit=granted)
+        if action!='state' or not row['modal_id'] or p.get('task_id')!=row['modal_id']:
+            raise DriveError('执行编号不匹配')
+        new = p['status']
+        if status in FINAL or STAGES.get(new,99)<STAGES.get(status,-1):
+            return row
+        if new not in FINAL and new not in STAGES and new!='uncertain':
+            raise DriveError('任务状态无效')
+        error = p.get('error')
+        if isinstance(error,dict):
+            error = error.get('message')
+        if error:
+            error = re.sub(r'https?://\S+', '[链接]', str(error))[:800]
+        change = dict(status=new,error=error or None)
+        if new=='completed':
+            value = p.get('completed_at')
+            done = now
+            if isinstance(value,(float,int)):
+                done = int(value*1000)
+            elif value:
+                done = int(datetime.fromisoformat(value.replace('Z','+00:00')).timestamp()*1000)
+            if not row['created_at']-60000 <= done <= now+300000:
+                raise DriveError('完成时间无效')
+            change.update(completed_at=done,expires_at=done+WEEK,error=None,
+                          metadata=metadata(p.get('audio') or p.get('video') or p.get('image') or {}))
+        if new in FINAL:
+            if not index.put(key('final',rid),change,skip_if_exists=True):
+                return lookup(resource,rid)
+        else:
+            index.put(key('progress',rid),change)
+        return {**row,**change}
+
+    data = {k:v for k,v in index.items() if isinstance(k,str) and k.startswith(prefix)}
+    groups = {'tasks':[], 'assets':[]}
+    ids = set(p.get('ids') or [])
+    cursor = p.get('cursor')
+    for k in data:
+        kind,_,identity = k[len(prefix):].partition(':')
+        if kind not in groups or resource not in ('library',kind):
+            continue
+        row = assemble(kind,identity,data)
+        if not row:
+            continue
+        if kind=='assets':
+            if ids and identity not in ids:
+                continue
+            if any(p.get(f) and p[f]!=row[f] for f in ('module','kind')):
+                continue
+            if cursor and (row['created_at'],identity)>=(cursor['created_at'],cursor['id']):
+                continue
+        groups[kind].append(row)
+    for rows in groups.values():
+        rows.sort(key=lambda row: (row['created_at'], row['id']), reverse=True)
+    reply = groups if resource == 'library' else {resource: groups[resource]}
+    if page or resource == 'library':
+        more = len(groups['assets']) > 50
+        reply['assets'] = groups['assets'][:50]
+        reply['next_cursor'] = ({k: reply['assets'][-1][k] for k in ('created_at', 'id')}
+                                if more else None)
+    return reply
+
+
 def run(credentials, connection=None, **options):
     session = connection or Connection()
     try:
+        if options.get('op') == 'records':
+            return record_index(session.authenticated_client(credentials), session=session, **options['request'])
         if options.get('op') == 'credits':
             import modal
             client = session.authenticated_client(credentials)
@@ -283,11 +501,13 @@ def run(credentials, connection=None, **options):
     except DriveError:
         raise
     except ImportError:
-        raise DriveError('云盘需要 modal==1.6.4') from None
+        raise DriveError('读取记录和云盘需要 modal==1.6.4') from None
     except FileExistsError:
         raise DriveError('文件已存在，请更换名称') from None
     except Exception:
         session.close()
+        if options.get('op') == 'records':
+            raise DriveError('Modal 记录操作未确认，请先查询原任务，避免重复提交') from None
         raise DriveError('文件操作失败，请检查工作区授权、路径、文件类型和网络') from None
     finally:
         if connection is None:
