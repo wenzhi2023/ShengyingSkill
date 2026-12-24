@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "1.7.0"
+VERSION = "2.0.0"
 
 class SafeError(Exception):
     pass
@@ -46,6 +46,20 @@ def load_api_key():
     if not isinstance(key, str) or not re.fullmatch(r'syak_[a-f0-9]{64}', key):
         raise SafeError(f'{source} 中的声影 API Key 无效')
     return key
+
+
+def public_source(value):
+    """A persistent external address must not carry temporary credentials."""
+    try:
+        u = urllib.parse.urlsplit(value)
+        if (isinstance(value, str) and value.startswith('https://') and len(value) <= 8192
+                and u.hostname and '.' in u.hostname and u.port in (None, 443)
+                and not re.search(r'[?#@\\\s]', value) and not u.hostname.endswith('.local')
+                and not re.fullmatch(r'[0-9.]+', u.hostname)):
+            return value
+    except (TypeError, ValueError, AttributeError):
+        pass
+    raise SafeError('请提供无凭据、无查询参数的公开 HTTPS 地址')
 
 
 class Client:
@@ -173,22 +187,6 @@ class Client:
             data = self.model(d, '/files?'+query, 'POST', f, {'Content-Type':mime,'Content-Length':str(size)})
         return self.cloud('/records/assets','POST',{'module':module,'kind':kind,'file_id':data['file_id'],'name':p.name,'size':size,'content_type':mime,'deployment_id':d['id']})
 
-    def use_drive(self, module, kind, remote):
-        import drive
-        deployment = self.deployment(module=module)
-        credentials = self.cloud('/drive', 'POST', {})
-        try:
-            asset = drive.run(credentials, op='use', module=module, kind=kind, remote=remote)
-        except drive.DriveError as exc:
-            raise SafeError(str(exc)) from None
-        # Confirm the configured deployment sees the same file before indexing.
-        info = self.model(deployment, '/files/' + asset['file_id'])
-        if (info.get('file_id'), info.get('size_bytes'), info.get('content_type')) != (
-                asset['file_id'], asset['size'], asset['content_type']):
-            raise SafeError('工作区与模型部署的素材信息不匹配')
-        return self.cloud('/records/assets', 'POST', dict(asset, module=module, kind=kind,
-                                                          deployment_id=deployment['id']))
-
     def upload_voice(self, module, name, text, file):
         if module not in ('vox', 'qwen'):
             raise SafeError('音色模块无效')
@@ -221,6 +219,16 @@ class Client:
             raise SafeError('音频已上传到 Modal，但声影记录保存失败；请刷新 voices 核对，避免重复上传') from None
 
     def reserve(self, payload):
+        payload = dict(payload)
+        for field, target in (('reference_images','reference_ids' if payload['module']=='image' else 'image_ids'),
+                              ('reference_videos','video_ids'), ('reference_audios','audio_ids'),
+                              ('audio','audio_id'), ('video','video_id'), ('image','image_id'),
+                              ('first_frame','first_id'), ('last_frame','last_id')):
+            if field in payload:
+                if target in payload:
+                    raise SafeError('请勿重复指定素材')
+                payload[target] = payload.pop(field)
+
         fields = {
             'vox': 'name prompt text language',
             'qwen': 'name prompt text language',
@@ -232,6 +240,10 @@ class Client:
         }
         if set(payload) - {'request_id', 'module'} - set(fields[payload['module']].split()):
             raise SafeError('包含不支持的参数，请核对参数表')
+        for value in payload.values():
+            for ref in (value if isinstance(value, list) else [value]):
+                if isinstance(ref, dict) and ref.get('source') == 'url':
+                    public_source(ref.get('url'))
         d = self.deployment(module=payload['module'])
         # request_id must come from the authored payload, never regenerated on retry.
         if not re.fullmatch(r'[a-f0-9-]{36}', payload.get('request_id','')):
@@ -263,33 +275,54 @@ class Client:
                 raise SafeError('音色状态异常')
             return self.signed(data['audio_url'],source)
         assets = None
-        def asset(id):
+        def url(ref):
             nonlocal assets
+            if isinstance(ref, dict):
+                if ref.get('source') == 'drive':
+                    import drive
+                    try:
+                        info = drive.run(self.cloud('/drive', 'POST', {}), op='url', remote=ref['path'])
+                    except drive.DriveError as exc:
+                        raise SafeError(str(exc)) from None
+                    if ref.get('version', info['version']) != info['version']:
+                        raise SafeError('云盘文件已更新，请重新选择')
+                    return info['url']
+                if ref.get('source') == 'task':
+                    sample = self.task(ref['task_id'])
+                    source = self.deployment(deployment_id=sample['deployment_id'])
+                    data = self.model(source, self.route(sample['module'])+'/'+sample['modal_id'])
+                    if data.get('task_id') != sample['modal_id'] or data.get('status') != 'completed':
+                        raise SafeError('引用作品不可用')
+                    return self.signed(data.get('image_url') or data.get('video_url') or data.get('audio_url'), source)
+                if ref.get('source') == 'url':
+                    return public_source(ref['url'])
+                ref = ref['asset_id']
             if assets is None:
                 assets = {x['id']:x for x in self.cloud('/records/assets')['assets']}
-            a = assets.get(id)
-            if not a or a['module'] != t['module']:
+            a = assets.get(ref)
+            if not a:
                 raise SafeError('素材不存在或已过期')
-            return a
-        def url(id):
-            return self.asset_url(asset(id))
-        def local_file(id):
-            a = asset(id)
-            if a['deployment_id'] != d['id']:
-                raise SafeError('素材必须来自当前部署')
-            return a['file_id']
+            return self.asset_url(a)
+
+        def many(refs):
+            nonlocal assets
+            if any(isinstance(r, str) or r.get('source') == 'asset' for r in refs):
+                assets = {x['id']:x for x in self.cloud('/records/assets')['assets']}
+            keys = [json.dumps(r, sort_keys=True) for r in refs]
+            unique = dict(zip(keys, refs))
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                resolved = dict(zip(unique, pool.map(url, unique.values())))
+            return [resolved[key] for key in keys]
+
         if t['module'] == 'image':
             w, h = {'1:1':(1024,1024),'16:9':(1280,720),'9:16':(720,1280)}[p['aspect_ratio']]
             q = dict(prompt=p['prompt'].strip(), width=w, height=h, seed=p['seed'])
-            if 'reference_ids' in p:
-                q['reference_file_ids'] = [local_file(x) for x in p['reference_ids']]
-            elif 'reference_id' in p:
-                q.update(reference_file_id=local_file(p['reference_id']), strength=p['strength'])
-                if 'second_reference_id' in p:
-                    q['second_reference_file_id'] = local_file(p['second_reference_id'])
+            refs = p.get('reference_ids') or [p[k] for k in ('reference_id','second_reference_id') if k in p]
+            if refs:
+                q['reference_image_urls'] = many(refs)
         elif t['module'] == 'shuziren':
-            q = dict(resolution=p['resolution'], video_id=local_file(p['video_id']),
-                     audio_id=local_file(p['audio_id']))
+            video, audio = many([p['video_id'],p['audio_id']])
+            q = dict(resolution=p['resolution'], video_url=video, audio_url=audio)
         elif t['module'] == 'voice':
             q = {k:p[k] for k in ('text','reference_text','speed')}
             q['reference_audio_url'] = design_url() if 'voice_task_id' in p else url(p['audio_id'])
@@ -316,12 +349,10 @@ class Client:
                     q[dest] = url(p[src])
             if p['task_type'] == 'reference_to_video':
                 groups = [('reference_image_urls','image_ids'),('reference_video_urls','video_ids'),('reference_audio_urls','audio_ids')]
-                ids = list(dict.fromkeys(x for _,src in groups for x in p.get(src,[])))
-                inputs = [asset(x) for x in ids]
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    urls = dict(zip(ids, pool.map(self.asset_url, inputs)))
+                inputs = [x for _,src in groups for x in p.get(src,[])]
+                urls = iter(many(inputs))
                 for dest,src in groups:
-                    q[dest] = [urls[x] for x in p.get(src,[])]
+                    q[dest] = [next(urls) for _ in p.get(src,[])]
         return q
 
     def submit(self, task_id):
@@ -339,6 +370,8 @@ class Client:
                     or ('second_reference_id' in p and not health.get('multi_reference'))
                     or len(p.get('reference_ids', [])) > health.get('max_reference_images', 0)):
                 raise SafeError('当前部署不支持所选参考图参数，请更新图片服务')
+        if (t['module'] == 'shuziren' or t['module'] == 'image' and p.get('task_type') == 'image_to_image') and not health.get('url_inputs'):
+            raise SafeError('请先更新模型以支持 HTTPS 素材')
         if not health.get('client_task_id'):
             raise SafeError('管理员需先更新模型，以支持稳定任务编号')
         q = self.submission(t, d)  # Resolve and validate materials before claiming.
@@ -445,10 +478,7 @@ def main():
         if command.startswith('download'):
             x.add_argument('--out', required=True)
     drive_parser = sub.add_parser('drive').add_subparsers(dest='op', required=True)
-    use = drive_parser.add_parser('use')
-    use.add_argument('remote')
-    use.add_argument('--module', choices=['voice','image','video','shuziren'], required=True)
-    use.add_argument('--kind', choices=['audio','image','video'], required=True)
+    drive_parser.add_parser('url').add_argument('remote')
     for op in ('ls','read','write','upload','download','mkdir','rm','save-task','save-asset'):
         cmd = drive_parser.add_parser(op)
         if op in ('upload','save-task','save-asset'):
@@ -473,9 +503,7 @@ def main():
             raise SafeError('目标已存在，请更换文件名')
         if args.cmd == 'drive' and args.op == 'download' and os.path.lexists(args.target):
             raise SafeError('目标已存在，请更换文件名')
-        if args.cmd == 'drive' and args.op == 'use':
-            result = c.use_drive(args.module, args.kind, args.remote)
-        elif args.cmd == 'drive':
+        if args.cmd == 'drive':
             import drive
             credentials = c.cloud('/drive','POST',{})
             opts = dict(op=args.op, remote=args.remote, overwrite=getattr(args,'overwrite',False))

@@ -2,7 +2,7 @@
 name: shengying
 description: 使用声影账号查询授权模型、素材与作品，管理我的空间中的长期云端文件和项目目录，上传和下载媒体，设计音色、复用我的音色，调用声音合成、图片生成与编辑、H3 视频、数字人口播，查询或恢复已有任务。供用户直接使用或由其他创作技能调用。
 metadata:
-  version: "1.7.0"
+  version: "2.0.0"
 ---
 
 # 声影
@@ -15,12 +15,12 @@ metadata:
 4. 中断或超时后用原编号 status 查询，必要时从 tasks 找回。预留响应丢失可用相同 request_id 和完全相同的参数恢复预留。不得换号重试。每 10–15 秒查询，completed 后用 download 保存至未占用的目标。failed、expired、deleted 停止，uncertain 或持续网络异常只查询原任务，报告编号及待确认状态。
 5. 仅在可信环境运行。认证与记录走声影，媒体、推理和状态直连 Modal，服务可见运行环境的网络出口。创作 Key 可取得授权模型的服务密钥，撤销平台 Key 不会撤销已获取的服务密钥。勿展示配置、签名链接或请求头。
 
-6. 音色设计默认选择 vox（VoxCPM2），用户指定 Qwen 时用 qwen。不要未经同意换模型。设计音色长期保留，用户主动删除后不可恢复。用 voices 查找可用音色，仅用于声音复刻：传 voice_task_id，并将样音台词作为 reference_text。视频多模态参考只使用上传的音频素材。确认来源模型与目标模型都在授权范围。用户要求保存自己的音色时，用 upload-voice 上传 3–30 秒 WAV/MP3 并填写名称和样音原文；音频直传 Modal，记录经声影保存，需创作 Key 和对应模块授权。
+6. 音色设计默认选择 vox（VoxCPM2），用户指定 Qwen 时用 qwen。不要未经同意换模型。设计音色长期保留，用户主动删除后不可恢复。用 voices 查找可用音色，仅用于声音复刻：传 voice_task_id，并将样音台词作为 reference_text。视频可引用授权范围内的音频素材和作品。确认来源模型与目标模型都在授权范围。用户要求保存自己的音色时，用 upload-voice 上传 3–30 秒 WAV/MP3 并填写名称和样音原文；音频直传 Modal，记录经声影保存，需创作 Key 和对应模块授权。
 
 7. 管理「我的空间」用 drive，已知多个目录时优先一次执行 `drive ls / /角色 /场景`，按返回的 directories 顺序读取。单目录仍返回 path 和 items。需独立授权云盘的创作 Key 和 Python 依赖。首次使用请在运行 Skill 的环境安装 `python3 -m pip install modal==1.6.4 Pillow==12.2.0 av==16.1.0`。仅限可信设备，授权可获得整个 Modal 工作区凭据。默认不覆盖文件，删除和覆盖需要用户明确指示。先读取项目进度再接手，结束时写入用户指定的云端路径。仅同步用户选定的文件，不上传密钥、凭据文件或本地配置。临时素材与普通生成结果保留 7 天，音色与「我的文件」长期保留。
 
 ### 直接引用「我的文件」
 
-创作需使用长期素材时，先用 `drive ls /角色` 确认路径，执行 `python3 scripts/shengying.py drive use "/角色/小雨.png" --module video --kind image`。只把返回的 `id` 填入创作参数的 `image_id` 或 `image_ids` 等素材字段，不填路径、file_id 或签名 URL。无需下载再上传。一次选多份素材时按顺序分别引用。只有用户要求创作时才进入 reserve 和 submit，重试预留时复用原素材 ID、完整参数及 request_id。
+先用 `drive ls /角色` 确认路径。预留时在素材字段中传 `{"source":"drive","path":"/角色/小雨.png"}`。多素材按顺序传数组。提交前自动签发一小时有效的 HTTPS 链接，模型直接读取文件。只有用户要求创作才提交，素材准备失败时使用原预留编号恢复。
 
-模块与类型支持 voice/audio、image/image、video/image|audio|video、shuziren/audio|video。需要模型权限、云盘授权和支持 import_drive 的同工作区部署。原件长期保存，模型内生成的临时素材可复用 7 天，过期后重新引用。引用不会生成作品。若部署过旧，提示升级，不自动改走本地下载。
+需要独立云盘权限和已部署的 shengying-drive-api。单独获取链接用 `drive url /角色/小雨.png`，链接等同临时访问凭证，不展示在聊天或日志中。云盘文件变更后重新选择。图片、数字人需要支持 url_inputs 的模型版本。

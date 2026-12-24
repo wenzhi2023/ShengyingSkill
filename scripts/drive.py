@@ -208,8 +208,6 @@ class Connection:
         return self.volume
 
 
-APPS = {'voice': 'cosyvoice3-clone', 'image': 'z-image-turbo',
-        'video': 'minimaxh3-video-api', 'shuziren': 'shuziren-duix'}
 FORMATS = {
     'voice': {'audio': 'wav mp3'},
     'image': {'image': 'png jpg jpeg webp'},
@@ -218,29 +216,26 @@ FORMATS = {
 }
 
 
-def use_file(client, remote, module, kind):
+def sign_file(client, remote, module=None, kind=None):
     import modal
-    import re
+    import time
+    from urllib.parse import urlsplit
     name = path(remote)
-    suffix = Path(name).suffix.lower()
-    if suffix[1:] not in FORMATS.get(module, {}).get(kind, '').split():
-        raise DriveError('文件格式与模型或素材类型不匹配')
+    if name == '/' or len(name.encode()) > 1500:
+        raise DriveError('文件路径无效')
+    if module and Path(name).suffix.lower()[1:] not in FORMATS.get(module, {}).get(kind, '').split():
+        raise DriveError('文件类型不符合模型要求')
     try:
-        fn = modal.Function.from_name(APPS[module], 'import_drive', client=client, environment_name='main')
-        meta = fn.remote(name, kind)
-    except modal.exception.NotFoundError:
-        raise DriveError('模型未支持我的文件，请更新对应模型部署') from None
+        fn = modal.Function.from_name('shengying-drive-api', 'sign', client=client, environment_name='main')
+        result = fn.remote(name)
     except Exception:
-        raise DriveError('引用失败，请检查模型部署、云盘授权和网络') from None
-    if meta.get('error'):
-        raise DriveError({'missing': '原文件不存在，请刷新我的文件', 'size': '文件为空或超过模型限制',
-                          'invalid': '文件路径、格式、尺寸或时长不符合模型要求'}.get(meta['error'], '模型读取我的文件失败'))
-    expected = r'[a-f0-9]{32}' + ('' if module == 'shuziren' else re.escape(suffix))
-    if (not re.fullmatch(expected, meta['file_id']) or not meta['content_type'].startswith(kind + '/')
-            or not 0 < meta['size_bytes'] <= 500_000_000):
-        raise DriveError('模型返回的文件信息不匹配')
-    return dict(file_id=meta['file_id'], name=Path(name).name, size=meta['size_bytes'],
-                content_type=meta['content_type'])
+        raise DriveError('签名失败，请检查云盘服务部署和网络') from None
+    url = urlsplit(result.get('url', ''))
+    if (url.scheme != 'https' or not url.hostname or not url.hostname.endswith('.modal.run')
+            or url.username or url.password or result.get('expires', 0) <= time.time()
+            or result.get('name') != Path(name).name or not 0 < result.get('size', 0) <= 500_000_000):
+        raise DriveError('签名无效，文件已变更、不存在或超限')
+    return result
 
 
 def run(credentials, connection=None, **options):
@@ -274,9 +269,9 @@ def run(credentials, connection=None, **options):
             volume = session.connect(credentials)
             with ThreadPoolExecutor(max_workers=4) as pool:
                 return {'images': list(pool.map(lambda n: read_poster(volume, n), paths))}
-        if options.get('op') == 'use':
+        if options.get('op') == 'url':
             session.connect(credentials)
-            return use_file(session.client, options['remote'], options['module'], options['kind'])
+            return sign_file(session.client, options['remote'], options.get('module'), options.get('kind'))
         if options.get('op') == 'preload':
             # Login must never create an unused volume.
             volume = session.connect(credentials, warmup=True)

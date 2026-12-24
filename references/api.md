@@ -1,6 +1,6 @@
 # 调用约定
 
-从技能根目录执行 `python3 scripts/shengying.py 命令`，Windows 可用 `py -3`。成功返回 JSON，失败退出码非零。仅 drive 命令需要 Modal Python SDK。
+从技能根目录执行 `python3 scripts/shengying.py 命令`，Windows 可用 `py -3`。成功返回 JSON，失败退出码非零。drive 命令和提交云盘引用时需要 Modal Python SDK。
 
 每次启动按以下顺序读取凭据，遇到格式错误或权限错误即停止。
 
@@ -35,12 +35,25 @@
 {"module":"video","request_id":"REQUEST_UUID","task_type":"text_to_video","prompt":"海面泛起微光","duration":5,"aspect_ratio":"16:9","generation_mode":"fast"}
 ```
 
-所有任务都要 module 和 request_id。素材使用相同模块 upload 或 assets 返回的 id，跨模块需重新上传，图片作品转视频除外。
+所有任务都要 module 和 request_id。素材引用由客户端在提交前解析。可传 upload 或 assets 返回的业务 id，不能传模型 File ID。
 
-- voice 传 text、audio_id、reference_text（参考录音原文）、speed（0.5–2）。仅上传音频。
-- image 传 prompt、aspect_ratio（1:1、16:9、9:16）、seed（0 至 4294967295 整数）。task_type 为 text_to_image 或 image_to_image。后者加 reference_ids（1–10 个不同图片 UUID，按顺序）。旧服务可改用 reference_id、可选 second_reference_id 及 strength（0.2–0.95），勿混用。图片 PNG/JPEG/WebP，最大 20 MiB。
+- voice 传 text、audio_id、reference_text（参考录音原文）、speed（0.5–2）。支持下列音频来源。
+- image 传 prompt、aspect_ratio（1:1、16:9、9:16）、seed（0 至 4294967295 整数）。task_type 为 text_to_image 或 image_to_image。后者加 reference_ids（1–10 个不同的图片引用，按顺序）。图片 PNG/JPEG/WebP，最大 20 MiB。
 - video 传 prompt、duration（5/10/15 秒）、aspect_ratio（16:9 或 9:16）、task_type。可选非负整数 seed 和 generation_mode（economy 经济、fast 默认极速、quality 画质增强）。画幅表示方向，勿传超分输出尺寸。text_to_video 无素材，image_to_video 加 image_id 或已完成图片作品的 image_task_id（需同时授权 image），first_last_frame 加 first_id 和 last_id，reference_to_video 加 image_ids、video_ids、audio_ids 数组（分别最多 9、3、3，总数 1–12）。
-- shuziren 传 video_id、audio_id、resolution（720 或 1080）。素材为同一部署的 MP4/MOV 与 WAV/MP3。
+- shuziren 传 video_id、audio_id、resolution（720 或 1080）。素材为 MP4/MOV 与 WAV/MP3。
+
+每个素材位置可使用以下来源。跨模型作品需要同时授权来源和目标模型。
+
+- 云盘文件 `{"source":"drive","path":"/角色/小雨.png"}`，可加 `version` 固定到签名返回的版本。
+- 历史作品 `{"source":"task","task_id":"作品 UUID"}`。
+- 上传素材 `{"source":"asset","asset_id":"素材 UUID"}`。
+- 外部公开资源 `{"source":"url","url":"https://example.com/a.png"}`。持久记录仅允许无账号、查询参数和片段的公开地址。模型 HTTPS 接口本身支持签名查询参数。
+
+reserve 支持将 image、audio、video、first_frame、last_frame 写作单个来源，将 reference_images、reference_audios、reference_videos 写作数组。不要同时指定同义字段。
+
+```json
+{"module":"image","request_id":"替换为 UUID","task_type":"image_to_image","prompt":"换成雪景","aspect_ratio":"1:1","seed":42,"reference_images":[{"source":"drive","path":"/角色/小雨.png"}]}
+```
 
 输出通常分别为 WAV、PNG、MP4、MP4，以任务 metadata 为准。HTTP 401 检查密钥有效期，403 检查权限，429 检查并发及素材上限。提交后发生任何错误都保留原编号。
 
@@ -67,7 +80,7 @@ Skill 使用 `upload-voice` 执行同样操作，需要创作 Key 和对应 vox/
 - `drive mkdir /EP01` 创建目录。
 - `drive upload 本地文件 /EP01/角色.png`、`drive download /EP01/角色.png 新文件.png`
 - 上传图片、视频或转存成品时，本地从原件生成 JPEG 小图，和原文件一起写入同一 Volume。保留目录 `/.shengying-thumbnails-v1/` 由工具管理。已有文件不会自动下载补图。返回 warning 时原件已保存，不要重复上传或重新生成。音频不生成缩略图。
-- `drive use /EP01/角色.png --module video --kind image` 在目标模型的 Modal 工作区内创建 7 天素材副本，原文件不变。返回值的 `id` 与 upload 返回的素材 ID 用法一致。每次引用都会新建副本，同一模型同一版本的素材有效期内可直接复用该 ID。
+- `drive url /EP01/角色.png` 返回一小时有效的链接、文件名、大小和版本。不要将链接写入任务或日志。
 - `--module voice` 支持 audio（WAV、MP3），image 支持 image（PNG、JPEG、WebP），shuziren 支持 audio（WAV、MP3）和 video（MP4、MOV），video 支持上述全部格式以及 M4A、FLAC、OGG 音频。仍需满足模型的大小和时长要求。
 - `drive read /EP01/进度.md` 读取不超过 2 MB 的 UTF-8 文本。用 `drive write /EP01/进度.md` 从标准输入写入。
 - `drive save-task 任务ID /EP01/成片.mp4`、`drive save-asset 素材ID /EP01/图.png`。单次转存上限 256 MB，超出时下载后上传。不会重新生成。
