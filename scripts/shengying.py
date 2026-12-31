@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "3.2.1"
+VERSION = "3.2.2"
 
 class SafeError(Exception):
     pass
@@ -65,7 +65,7 @@ def public_source(value):
 class Client:
     def __init__(self):
         self.key = load_api_key()
-        self.base = 'https://modalweb.qiumuai.com'
+        self.base = 'https://admin.qiumuai.com'
         self.http = urllib.request.build_opener(NoRedirect())
         self.http.addheaders = [('User-Agent', 'ShengyingSkill/' + VERSION)]
         self.config = None
